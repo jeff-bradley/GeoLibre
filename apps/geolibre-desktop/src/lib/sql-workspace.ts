@@ -1,4 +1,4 @@
-import type { GeoLibreLayer } from "@geolibre/core";
+import { resolveReadableUrl, type GeoLibreLayer } from "@geolibre/core";
 import type { Feature, FeatureCollection, Geometry } from "geojson";
 import {
   DuckDBDataProtocol,
@@ -80,7 +80,7 @@ const BARE_SOURCE_PATTERN =
 // bare so GDAL handles them. Matching only reader-call arguments (rather than
 // any URL) means a URL inside an unrelated string literal is never rewritten.
 const REMOTE_READER_ARG_PATTERN =
-  /\b(read_parquet|parquet_scan|read_csv_auto|read_csv|read_json_auto|read_json|read_ndjson_auto|read_ndjson)\s*\(\s*'(https?:\/\/[^']+)'/gi;
+  /\b(read_parquet|parquet_scan|read_csv_auto|read_csv|read_json_auto|read_json|read_ndjson_auto|read_ndjson)\s*\(\s*['"](https?:\/\/[^'"]+)['"]/gi;
 
 // Public sample dataset used both by the dialog's example queries and as the
 // pre-spatial HTTP warm-up read. A pre-spatial remote read_parquet is what
@@ -207,20 +207,49 @@ export function previewLayerColumns(
  *   layer cannot break queries that never touch it (issue #3514).
  * @returns The registered tables in registration order.
  */
+const registeredParquetHandles = new WeakMap<AsyncDuckDB, Map<string, string>>();
+
 export async function registerLayerTables(
   db: AsyncDuckDB,
   connection: AsyncDuckDBConnection,
   layers: GeoLibreLayer[],
   filePrefix: string,
+  statement?: string,
   registeredFiles?: string[],
   failures?: SqlLayerRegistrationFailure[],
 ): Promise<SqlWorkspaceTable[]> {
   const registered: SqlWorkspaceTable[] = [];
+  const statementLower = statement?.toLowerCase();
+
+  let dbHandles = registeredParquetHandles.get(db);
+  if (!dbHandles) {
+    dbHandles = new Map<string, string>();
+    registeredParquetHandles.set(db, dbHandles);
+  }
 
   for (const { layer, tableName } of assignTableNames(layers)) {
-    // assignTableNames already filters out layers without geojson; this guard
-    // narrows the optional `layer.geojson` to FeatureCollection for the call
-    // below (TypeScript does not carry the filter's narrowing across functions).
+    // Optimization: skip registering layers that the query does not even reference.
+    // This saves massive JSON.stringify + WASM IO overhead on every query for heavy maps.
+    if (statementLower && !statementLower.includes(tableName.toLowerCase())) {
+      continue;
+    }
+
+    const parquetUrl = layer.metadata?.parquetUrl as string | undefined;
+
+    if (parquetUrl) {
+      const resolvedUrl = await resolveReadableUrl(parquetUrl);
+      const handle = `__geolibre_parquet_${tableName}.parquet`;
+      if (dbHandles.get(handle) !== resolvedUrl) {
+        await db.registerFileURL(handle, resolvedUrl, DuckDBDataProtocol.HTTP, true);
+        dbHandles.set(handle, resolvedUrl);
+      }
+      await connection.query(
+        `CREATE OR REPLACE TEMP VIEW ${quoteIdentifier(tableName)} AS SELECT * FROM read_parquet(${quoteSqlString(handle)})`,
+      );
+      registered.push({ tableName, layerName: layer.name });
+      continue;
+    }
+
     if (!layer.geojson) continue;
     const fileName = `${filePrefix}__${tableName}.geojson`;
     // Drop GDAL's reserved OGC_FID and rename case-only duplicate property
@@ -465,9 +494,25 @@ async function registerRemoteSources(
   for (const [url, reader] of readerByUrl) {
     const handle = remoteHandleName(filePrefix, index, url);
     index += 1;
-    // directIO = true forces range-based reads so the whole file is never
-    // buffered locally.
-    await db.registerFileURL(handle, url, DuckDBDataProtocol.HTTP, true);
+    const isParquet = reader === "read_parquet" || reader === "parquet_scan";
+    if (isParquet) {
+      // directIO = true forces range-based reads so the whole file is never
+      // buffered locally.
+      await db.registerFileURL(handle, url, DuckDBDataProtocol.HTTP, true);
+    } else {
+      // Dynamic REST APIs and remote CSV/JSON endpoints frequently reject HTTP HEAD (405)
+      // or HTTP Range headers. Fetch via standard browser GET and register as an in-memory virtual file.
+      try {
+        const response = await fetch(url);
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status} ${response.statusText}`);
+        }
+        const text = await response.text();
+        await db.registerFileText(handle, text);
+      } catch {
+        await db.registerFileURL(handle, url, DuckDBDataProtocol.HTTP, true);
+      }
+    }
     registeredFiles.push(handle);
     handleByUrl.set(url, handle);
     readerCalls.push(`${reader}(${quoteSqlString(handle)})`);
@@ -593,8 +638,17 @@ export async function runSqlQuery(sql: string, layers: GeoLibreLayer[]): Promise
       await resetSqlDatabase(db);
       return await attempt(await getSqlDatabase());
     }
+    if (isOutOfMemoryError(error)) {
+      await resetSqlDatabase(db);
+    }
     throw error;
   }
+}
+
+/** True when DuckDB-WASM exhausts linear memory. */
+function isOutOfMemoryError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /out of memory/i.test(message);
 }
 
 /** True when an error is the duckdb-wasm poisoned-instance "stoi" symptom. */
@@ -659,12 +713,12 @@ async function runSqlStatementOnce(
     // reads. Warm up with the query's own remote readers (no extra request),
     // and guarantee at least one read_parquet runs by falling back to a tiny
     // default parquet when the query has none of its own.
-    const warmups = [...readerCalls];
+    const warmups = readerCalls.filter(
+      (call) => call.startsWith("read_parquet") || call.startsWith("parquet_scan"),
+    );
     // read_parquet and its alias parquet_scan both initialise the HTTP read
     // path; only fall back to the default warmup when neither is present.
-    if (
-      !warmups.some((call) => call.startsWith("read_parquet") || call.startsWith("parquet_scan"))
-    ) {
+    if (warmups.length === 0) {
       warmups.push(`read_parquet(${quoteSqlString(SAMPLE_DATASET_URL)})`);
     }
     await ensureSpatialExtension(db, connection, async () => {
@@ -672,8 +726,22 @@ async function runSqlStatementOnce(
         await connection.query(`SELECT 1 FROM ${readerCall} LIMIT 0`);
       }
     });
+    await connection.query("SET preserve_insertion_order = false;");
+    await connection.query(
+      "CREATE OR REPLACE TEMP MACRO distance_meters(a, b) AS ST_Distance_Spheroid(ST_Point(ST_Y(a), ST_X(a)), ST_Point(ST_Y(b), ST_X(b))); " +
+        "CREATE OR REPLACE TEMP MACRO distance_miles(a, b) AS (ST_Distance_Spheroid(ST_Point(ST_Y(a), ST_X(a)), ST_Point(ST_Y(b), ST_X(b))) / 1609.344); " +
+        "CREATE OR REPLACE TEMP MACRO dwithin_miles(a, b, mi) AS (ST_DWithin(a, b, (mi) / 50.0) AND (ST_Distance_Spheroid(ST_Point(ST_Y(a), ST_X(a)), ST_Point(ST_Y(b), ST_X(b))) / 1609.344) <= (mi));",
+    );
     const failures: SqlLayerRegistrationFailure[] = [];
-    await registerLayerTables(db, connection, layers, filePrefix, registeredFiles, failures);
+    await registerLayerTables(
+      db,
+      connection,
+      layers,
+      filePrefix,
+      statement,
+      registeredFiles,
+      failures,
+    );
     // A layer that could not be registered is reported only when the query
     // fails, since a query that never names it should run normally.
     try {

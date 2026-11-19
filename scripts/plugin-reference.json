@@ -264,5 +264,9 @@
     "menu": "Controls (Search, Legend, Measure, …)",
     "description": "The component panels; each is toggled from the Controls menu rather than as one plugin.",
     "docs": "map-controls.md#component-tools"
+  },
+  "hitachi-energy-layers": {
+    "menu": "Add Data → Hitachi Energy Catalog",
+    "description": "Hitachi Energy cloud asset catalog for PMTiles and GeoParquet layers."
   }
 }

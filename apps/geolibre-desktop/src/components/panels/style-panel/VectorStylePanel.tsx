@@ -536,11 +536,19 @@ export function VectorStylePanel({
               <AttributeFormSection key={`af-${layer.id}`} layer={layer} />
             </>
           ) : null}
-          {/* The Popup designer reads the layer's field profile to offer the
-              fields, so like the sections above it needs the features in the
-              store. Keyed by layer so a half-edited expression never carries
-              over to the next layer. */}
-          {layer.geojson ? (
+          {/* The Popup & Hover Tooltip designer reads the layer's attribute field profile
+              to offer fields for configuration. In addition to standard in-memory GeoJSON layers
+              (which populate layer.geojson), vector tile layers (PMTiles / vector-tiles) and
+              GeoParquet layers stream features directly into WebGL and store their column metadata
+              in layer.metadata.fields. Rendering PopupSection for these formats enables interactive
+              hover tooltips and identify click popups across all vector data sources. */}
+          {layer.geojson ||
+          layer.type === "vector-tiles" ||
+          layer.type === "pmtiles" ||
+          (layer.metadata?.fields &&
+            Array.isArray(layer.metadata.fields) &&
+            layer.metadata.fields.length > 0) ||
+          layer.metadata?.sourceKind === "maplibre-gl-vector" ? (
             <>
               <Separator />
               <PopupSection key={`popup-${layer.id}`} layer={layer} />

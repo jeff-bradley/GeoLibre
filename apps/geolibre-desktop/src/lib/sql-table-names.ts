@@ -134,9 +134,9 @@ function sanitizeTableName(layerName: string, layerId: string): string {
 
 /**
  * Assign a unique table name to each layer that carries an in-memory GeoJSON
- * FeatureCollection. Names are derived from layer names and de-duplicated with a
- * numeric suffix on collision. Shared by registration and the UI preview so the
- * names cannot drift.
+ * FeatureCollection. Names are derived from layer names and de-duplicated with
+ * a numeric suffix on collision. Shared by registration and the UI preview so
+ * the names cannot drift.
  */
 export function assignTableNames(
   layers: GeoLibreLayer[],
@@ -144,7 +144,7 @@ export function assignTableNames(
   const assigned: Array<{ layer: GeoLibreLayer; tableName: string }> = [];
   const usedNames = new Set<string>();
   for (const layer of layers) {
-    if (!layer.geojson) continue;
+    if (!layer.geojson && !layer.metadata?.parquetUrl) continue;
     const baseName = sanitizeTableName(layer.name, layer.id);
     let tableName = baseName;
     let suffix = 2;
@@ -154,6 +154,19 @@ export function assignTableNames(
     }
     usedNames.add(tableName);
     assigned.push({ layer, tableName });
+  }
+  const catalog = (globalThis as unknown as { __geolibreRemoteSqlCatalog?: Map<string, string> })
+    .__geolibreRemoteSqlCatalog;
+  if (catalog) {
+    for (const [name, url] of catalog.entries()) {
+      const baseName = sanitizeTableName(name, name);
+      if (usedNames.has(baseName)) continue;
+      usedNames.add(baseName);
+      assigned.push({
+        layer: { id: baseName, name, metadata: { parquetUrl: url } } as unknown as GeoLibreLayer,
+        tableName: baseName,
+      });
+    }
   }
   return assigned;
 }

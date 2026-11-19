@@ -143,6 +143,7 @@ import {
   addLidarLayerFromBytes,
   setArcGisPortalAuth,
   setLocalizedErrorTranslator,
+  maplibreHitachiEnergyPlugin,
 } from "@geolibre/plugins";
 import { getDeploymentPolicy, readDeploymentEnvValue } from "../lib/deployment-env";
 import type { DeploymentPolicy } from "../lib/deployment-policy";
@@ -269,6 +270,7 @@ const BUILT_IN_PLUGINS: GeoLibrePlugin[] = [
   maplibreDynamicalPlugin,
   maplibreJaxaEarthPlugin,
   maplibreGeoLensPlugin,
+  maplibreHitachiEnergyPlugin,
   maplibreStreetViewPlugin,
   maplibreMapillaryPlugin,
   // The DGGS grid plugins (grouped into the Plugins menu's "DGGS" submenu,
@@ -323,6 +325,8 @@ const CONSENT_GATED_PLUGIN_IDS: ReadonlySet<string> = new Set([
 export const DEEP_LINKABLE_PLUGIN_IDS: readonly string[] = BUILT_IN_PLUGINS.map(
   (plugin) => plugin.id,
 ).filter((id) => !CONSENT_GATED_PLUGIN_IDS.has(id));
+
+manager.markDefaultActive(maplibreHitachiEnergyPlugin.id);
 
 // The Timelapse plugin records the map to a video blob but cannot depend on
 // the app's Tauri I/O helpers, so the save step (native dialog under Tauri,
