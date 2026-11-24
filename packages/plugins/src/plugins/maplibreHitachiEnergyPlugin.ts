@@ -14,17 +14,29 @@
  * - Seamless integration with the DuckDB WASM SQL workspace for spatial queries.
  */
 
-import type { GeoLibrePlugin } from "../types";
-import { resolveReadableUrl, useAppStore } from "@geolibre/core";
-import { registerAssistantGuidance } from "../assistant-tool-registry";
+import type { GeoLibreAppAPI, GeoLibrePlugin } from "../types";
 import {
+  parseS3Url,
+  projectFromStore,
+  resolveReadableUrl,
+  s3ObjectHttpsUrl,
+  serializeProject,
+  useAppStore,
+} from "@geolibre/core";
+import {
+  registerAssistantGuidance,
+  registerAssistantToolSpec,
+} from "../assistant-tool-registry";
+import {
+  fetchHitachiSidecar,
   installHitachiCloudSigner,
+  isLocalLoopbackHost,
   registerHitachiSqlTable,
   toHitachiCloudUri,
   type RemoteSqlCatalogColumn,
 } from "./gcs-protocol";
 import { addVectorLayerFromUrl } from "./maplibre-vector";
-import { addPMTilesLayerFromUrl } from "./maplibre-components";
+import { addPMTilesAsset } from "./stac-layers";
 
 // Common UI Button styles for primary and secondary format actions in cards
 const PRIMARY_BUTTON_STYLE =
@@ -174,15 +186,161 @@ function resolveStacHref(baseUri: string, relHref: string): string {
 }
 
 /**
- * Crawls a Portolan STAC catalog (`catalog.json` -> category subcatalogs -> layer `collection.json`
- * + `styles/default.json`) and converts it into GeoLibre dataset definitions.
+ * Converts a fast `catalog-index.json` entry into a GeoLibre dataset record in O(1) with zero extra fetches.
+ */
+async function convertIndexEntryToDataset(entry: any, baseCatalogUri: string): Promise<any | null> {
+  const collectionId = String(entry.id || "").trim() || "layer";
+  const title = entry.title || collectionId;
+  const description = entry.description || "";
+  const columns: RemoteSqlCatalogColumn[] = Array.isArray(entry.columns) ? entry.columns : [];
+  const fields = columns.map((c) => c.name).filter((n) => n !== "geom");
+  const sourceLayers: string[] = Array.isArray(entry.sourceLayers) ? entry.sourceLayers : [collectionId];
+
+  const parsed = entry.style
+    ? parseMaplibreStyleJsonToGeoLibreStyle(entry.style)
+    : { style: { minZoom: 0, maxZoom: 24 }, customLayerType: undefined };
+  const parsedStyle = parsed.style;
+  const customLayerType = parsed.customLayerType;
+
+  const assets = entry.assets || {};
+  const parquetUri = assets.parquet ? resolveStacHref(baseCatalogUri, `./${assets.parquet}`) : undefined;
+  const pmtilesUri = assets.pmtiles ? resolveStacHref(baseCatalogUri, `./${assets.pmtiles}`) : undefined;
+  const thumbRaw = assets.thumbnail ? resolveStacHref(baseCatalogUri, `./${assets.thumbnail}`) : undefined;
+
+  let thumbnailUrl: string | undefined;
+  if (thumbRaw) {
+    try {
+      thumbnailUrl = thumbRaw.startsWith("gcs://")
+        ? await resolveReadableUrl(toHitachiCloudUri(thumbRaw))
+        : thumbRaw;
+    } catch {
+      thumbnailUrl = thumbRaw;
+    }
+  }
+
+  const formats: any[] = [];
+  if (pmtilesUri) {
+    formats.push({
+      label: "Vector Tiles",
+      layer: {
+        id: `stac_${collectionId}_pmtiles`,
+        name: title,
+        type: "pmtiles",
+        source: { type: "vector", url: pmtilesUri },
+        style: { ...parsedStyle },
+        opacity: 1,
+        metadata: {
+          ...(parquetUri ? { parquetUrl: toHitachiCloudUri(parquetUri) } : {}),
+          sourceLayers,
+          fields,
+        },
+      },
+    });
+  }
+  if (parquetUri) {
+    formats.push({
+      label: "GeoParquet",
+      layer: {
+        id: `stac_${collectionId}_parquet`,
+        name: title,
+        type: "geoparquet",
+        source: { type: "geojson", url: parquetUri },
+        style: { ...parsedStyle },
+        opacity: 1,
+        metadata: {
+          ...(customLayerType ? { customLayerType } : {}),
+          parquetUrl: toHitachiCloudUri(parquetUri),
+          externalNativeLayer: true,
+          controlOwnsPaint: true,
+          sourceKind: "maplibre-gl-vector",
+          vectorSource: "url",
+          fields,
+          vectorState: {
+            format: "geoparquet",
+            renderMode: "geojson",
+            ingestMode: "table",
+            picker: true,
+            style: { ...parsedStyle },
+          },
+        },
+      },
+    });
+  }
+
+  if (formats.length === 0) return null;
+
+  const zoomRange =
+    entry.minZoom != null && entry.maxZoom != null ? `z${entry.minZoom}–${entry.maxZoom}` : undefined;
+
+  return {
+    id: collectionId,
+    title,
+    description,
+    category: entry.category || "General",
+    thumbnailUrl,
+    parquetUrl: parquetUri,
+    featureCount: typeof entry.featureCount === "number" ? entry.featureCount : undefined,
+    geometryType: entry.geometryType || customLayerType,
+    zoomRange,
+    fieldCount: fields.length,
+    columns,
+    keywords: Array.isArray(entry.keywords) ? entry.keywords : [],
+    license: entry.license || "proprietary",
+    attribution: entry.attribution || "Hitachi Energy",
+    contact: entry.contact,
+    processingNotes: entry.processingNotes,
+    formats,
+  };
+}
+
+/**
+ * Loads the Portolan STAC catalog via the 1-request `catalog-index.json` rollup (if present),
+ * falling back to crawling `catalog.json` -> category subcatalogs -> `collection.json`.
+ * Only probes `127.0.0.1:8000` when running on localhost.
  */
 export async function loadPortolanStacDatasets(): Promise<{
   sourceLabel: string;
   datasets: any[];
 } | null> {
+  const localDev = isLocalLoopbackHost();
+
+  // 1. Fast single-request rollup index (`catalog-index.json` scales effortlessly to 100+ layers)
+  const indexCandidates = [
+    ...(localDev
+      ? [
+          {
+            label: "Local Portolan Index (127.0.0.1:8000/catalog)",
+            indexUri: "http://127.0.0.1:8000/catalog/catalog-index.json",
+            baseUri: "http://127.0.0.1:8000/catalog/catalog.json",
+          },
+        ]
+      : []),
+    {
+      label: "GCS Portolan Index (gcs://catalog)",
+      indexUri: "gcs://catalog/catalog-index.json",
+      baseUri: "gcs://catalog/catalog.json",
+    },
+  ];
+
+  for (const cand of indexCandidates) {
+    const indexDoc = await fetchStacJson(cand.indexUri);
+    if (indexDoc?.type === "portolan-catalog-index" && Array.isArray(indexDoc.collections)) {
+      const built = (
+        await Promise.all(
+          indexDoc.collections.map((entry: any) => convertIndexEntryToDataset(entry, cand.baseUri)),
+        )
+      ).filter(Boolean);
+      if (built.length > 0) {
+        return { sourceLabel: cand.label, datasets: built };
+      }
+    }
+  }
+
+  // 2. Standard Portolan STAC tree crawl fallback
   const candidates = [
-    { label: "Local Portolan STAC (127.0.0.1:8000/catalog)", uri: "http://127.0.0.1:8000/catalog/catalog.json" },
+    ...(localDev
+      ? [{ label: "Local Portolan STAC (127.0.0.1:8000/catalog)", uri: "http://127.0.0.1:8000/catalog/catalog.json" }]
+      : []),
     { label: "GCS Portolan STAC (gcs://catalog)", uri: "gcs://catalog/catalog.json" },
   ];
 
@@ -424,8 +582,11 @@ function sanitizeSqlAlias(name: string): string {
 function buildPortolanCatalogAssistantGuidance(datasets: any[]): string {
   const header = [
     "## Hitachi Energy Portolan STAC Catalog (Pre-Registered in DuckDB)",
-    "The following Portolan STAC GeoParquet collections are pre-registered in DuckDB and can be queried directly via `run_sql` AT ANY TIME — even when no layers are added to the map (`list_layers` may show 0 map layers, or shows them as catalog tables).",
-    "Never tell the user a layer is unavailable just because it has not been added to the map; query its SQL table name directly with `run_sql` (and set `add_as_layer: true` if the user wants the query result added to the map).",
+    "- Every collection below is pre-registered in DuckDB (`geom` in `EPSG:4326` lon/lat) and can be queried via `run_sql` AT ANY TIME — even when 0 layers are added to the map.",
+    "- For catalog, PMTiles, or external GeoParquet layers (or if `run_algorithm` reports no GeoJSON features), use `run_sql` with DuckDB Spatial and `add_as_layer: true`.",
+    "- **CRS / Projection rule in DuckDB**: `geom` is in degrees (`OGC:CRS84` / `EPSG:4326` lon,lat) — NEVER pass meters/miles directly to `ST_Buffer(geom, d)` or `ST_Area(geom)` on unprojected degrees! Reproject to a planar meter CRS (e.g. `EPSG:5070` for North America) and reproject back to `OGC:CRS84` for map display: `ST_Transform(ST_Buffer(ST_Transform(geom, 'OGC:CRS84', 'EPSG:5070'), 100), 'EPSG:5070', 'OGC:CRS84') AS geom`. For point proximity/distances, prefer built-in spheroid macros `distance_meters(a, b)`, `distance_miles(a, b)`, and `dwithin_miles(a, b, mi)`.",
+    "- Call `describe_catalog_layer` whenever you need full FGDC column descriptions, coded domain values, or want to search across 100+ catalog layers.",
+    "- Call `add_catalog_layer` when the user wants a catalog layer added to the map with its full thematic/voltage-class styling (prefer `pmtiles` for fast visual display).",
     "",
   ].join("\n");
 
@@ -522,6 +683,8 @@ export function ensurePortolanCatalogLoaded(): Promise<{
 // the Hitachi Energy panel or adds any layer to the map.
 if (typeof window !== "undefined") {
   void ensurePortolanCatalogLoaded();
+  // Re-wrap after all synchronous top-level imports (including `s3-signer-setup.ts`) finish
+  queueMicrotask(() => installHitachiCloudSigner());
 }
 
 /**
@@ -657,6 +820,21 @@ function applyHitachiLayerStyling(
         name: dataset.title,
         opacity: targetOpacity,
         ...(format.layer?.popup ? { popup: format.layer.popup } : {}),
+        descriptiveMetadata: {
+          title: dataset.title,
+          ...(dataset.description ? { abstract: dataset.description } : {}),
+          ...(Array.isArray(dataset.keywords) && dataset.keywords.length > 0
+            ? { keywords: dataset.keywords }
+            : {}),
+          license: dataset.license === "other" ? "proprietary" : dataset.license || "proprietary",
+          attribution: dataset.attribution || "Hitachi Energy",
+          contact: {
+            name: dataset.contact?.name || "Hitachi Energy — Velocity Suite Customer Support",
+            email: dataset.contact?.email || "customercare.es@hitachienergy.com",
+            organization: "Hitachi Energy",
+          },
+          ...(dataset.processingNotes ? { lineage: dataset.processingNotes } : {}),
+        },
         style: normalizedStyle,
         metadata: {
           ...l.metadata,
@@ -824,7 +1002,361 @@ function applyHitachiLayerStyling(
   });
 }
 
+/**
+ * Adds a specific dataset format (PMTiles, GeoParquet, or COG) to the active GeoLibre map
+ * and synchronizes its Hitachi/Portolan thematic styling.
+ */
+export async function addCatalogDatasetFormatToMap(
+  api: GeoLibreAppAPI,
+  dataset: any,
+  format: any,
+): Promise<void> {
+  installHitachiCloudSigner();
+  const originalUrl = format?.layer?.url || format?.layer?.source?.url;
+  if (!originalUrl) {
+    throw new Error(`Dataset "${dataset?.title || dataset?.id}" has no source URL.`);
+  }
+  const cloudUri = toHitachiCloudUri(originalUrl);
+  const map = api.getMap?.();
+  const existingMapLayers = new Set(map?.getStyle?.()?.layers?.map((l: any) => l.id) || []);
+
+  let signedVectorUrl: string | undefined;
+  if (
+    format.label === "Vector Tiles" ||
+    format.layer?.type === "pmtiles" ||
+    format.layer?.source?.type === "vector"
+  ) {
+    await addPMTilesAsset(cloudUri, dataset.title);
+  } else if (
+    format.label.toLowerCase().includes("cog") ||
+    format.label.toLowerCase().includes("raster") ||
+    format.label.toLowerCase().includes("geotiff") ||
+    format.layer?.type === "raster" ||
+    format.layer?.type === "cog" ||
+    cloudUri.toLowerCase().endsWith(".tif") ||
+    cloudUri.toLowerCase().endsWith(".tiff")
+  ) {
+    if (typeof api.addCogLayer === "function") {
+      await api.addCogLayer(dataset.title, cloudUri, {
+        opacity: format.layer?.opacity ?? 1,
+      });
+    }
+    return;
+  } else {
+    // Match `maplibre-s3-browser.ts`: `VectorControl.addData` gates `urlLoader` on `/^https?:\/\//i`,
+    // so pass `s3ObjectHttpsUrl(location)` — `app.fetchVectorUrl` parses its bucket, signs via `/api/sign`,
+    // and keeps the unsigned URL on `layer.source.url` so saved maps drop embedded GeoJSON and reload cleanly.
+    const loc = parseS3Url(cloudUri);
+    signedVectorUrl = loc ? s3ObjectHttpsUrl(loc) : cloudUri;
+    await addVectorLayerFromUrl(api, signedVectorUrl, {
+      name: dataset.title,
+      fitBounds: false,
+      visible: true,
+      opacity: format.layer?.opacity ?? 1,
+      style: buildHitachiVectorControlStyle(format),
+    });
+  }
+
+  applyHitachiLayerStyling(api, dataset, format, cloudUri, existingMapLayers, signedVectorUrl);
+}
+
+/**
+ * Registers scalable AI Assistant tools (`describe_catalog_layer` & `add_catalog_layer`)
+ * so the LLM can search 100+ Portolan STAC collections, inspect full FGDC column metadata
+ * & coded values, and add styled PMTiles/GeoParquet layers to the map on command.
+ */
+function registerHitachiAssistantTools(api: GeoLibreAppAPI): () => void {
+  const disposers: Array<() => void> = [];
+  try {
+    disposers.push(
+      registerAssistantToolSpec({
+        name: "describe_catalog_layer",
+        description:
+          "Search the Hitachi Energy Portolan STAC catalog or inspect full FGDC column descriptions, types, coded values, feature counts, and DuckDB SQL table names for one or more layers. Works even when 0 layers are loaded on the map.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: {
+              type: "string",
+              description:
+                "Layer ID (e.g. 'e_transln', 'e_substn'), title, category, or search keyword. Leave empty to list all catalog layers.",
+            },
+          },
+        },
+        callback: async (rawInput) => {
+          const input = (rawInput ?? {}) as { query?: string };
+          const loaded = await ensurePortolanCatalogLoaded();
+          const allDatasets = loaded?.datasets ?? [];
+          const q = (input.query ?? "").trim().toLowerCase();
+
+          if (!q) {
+            return {
+              totalLayers: allDatasets.length,
+              layers: allDatasets.map((ds: any) => ({
+                id: ds.id,
+                sqlTable: sanitizeSqlAlias(ds.id || ds.title),
+                title: ds.title,
+                category: ds.category,
+                geometryType: ds.geometryType ?? null,
+                featureCount: ds.featureCount ?? null,
+              })),
+            };
+          }
+
+          const matches = allDatasets.filter((ds: any) => {
+            const id = String(ds.id || "").toLowerCase();
+            const title = String(ds.title || "").toLowerCase();
+            const cat = String(ds.category || "").toLowerCase();
+            const desc = String(ds.description || "").toLowerCase();
+            const kws: string[] = Array.isArray(ds.keywords) ? ds.keywords : [];
+            return (
+              id === q ||
+              title === q ||
+              id.includes(q) ||
+              title.includes(q) ||
+              cat.includes(q) ||
+              desc.includes(q) ||
+              kws.some((k) => k.toLowerCase().includes(q))
+            );
+          });
+
+          return {
+            matchCount: matches.length,
+            matches: matches.slice(0, 10).map((ds: any) => ({
+              id: ds.id,
+              sqlTable: sanitizeSqlAlias(ds.id || ds.title),
+              aliasSqlTable: sanitizeSqlAlias(ds.title),
+              title: ds.title,
+              category: ds.category,
+              description: ds.description,
+              geometryType: ds.geometryType ?? null,
+              featureCount: ds.featureCount ?? null,
+              availableFormats: (ds.formats || []).map((f: any) => f.label),
+              columns: ds.columns ?? [],
+            })),
+          };
+        },
+      }),
+    );
+
+    disposers.push(
+      registerAssistantToolSpec({
+        name: "add_catalog_layer",
+        description:
+          "Add a Hitachi Energy Portolan STAC catalog layer directly to the map with its official MapLibre thematic styling (e.g. voltage class colors). Prefer format 'pmtiles' for fast rendering of large datasets.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            layer: {
+              type: "string",
+              description: "Catalog layer ID (e.g. 'e_transln', 'e_substn') or title.",
+            },
+            format: {
+              type: "string",
+              enum: ["pmtiles", "geoparquet"],
+              description: "Delivery format: 'pmtiles' (fast vector tiles, default) or 'geoparquet'.",
+            },
+          },
+          required: ["layer"],
+        },
+        callback: async (rawInput) => {
+          const input = (rawInput ?? {}) as { layer?: string; format?: string };
+          const target = (input.layer ?? "").trim().toLowerCase();
+          if (!target) throw new Error("A layer ID or title is required.");
+
+          const loaded = await ensurePortolanCatalogLoaded();
+          const allDatasets = loaded?.datasets ?? [];
+          const ds =
+            allDatasets.find(
+              (d: any) =>
+                String(d.id || "").toLowerCase() === target ||
+                String(d.title || "").toLowerCase() === target,
+            ) ??
+            allDatasets.find(
+              (d: any) =>
+                String(d.id || "").toLowerCase().includes(target) ||
+                String(d.title || "").toLowerCase().includes(target),
+            );
+
+          if (!ds) {
+            throw new Error(`No catalog layer matching "${input.layer}". Call describe_catalog_layer first.`);
+          }
+
+          const wantParquet = input.format === "geoparquet";
+          const chosenFormat =
+            (ds.formats || []).find((f: any) =>
+              wantParquet ? f.label === "GeoParquet" : f.label === "Vector Tiles",
+            ) ?? ds.formats?.[0];
+
+          if (!chosenFormat) {
+            throw new Error(`Layer "${ds.title}" has no loadable format.`);
+          }
+
+          await addCatalogDatasetFormatToMap(api, ds, chosenFormat);
+          return {
+            added: true,
+            id: ds.id,
+            title: ds.title,
+            format: chosenFormat.label,
+            sqlTable: sanitizeSqlAlias(ds.id || ds.title),
+          };
+        },
+      }),
+    );
+  } catch (err) {
+    console.warn("[Hitachi Energy] Could not register assistant tools:", err);
+  }
+
+  return () => {
+    for (const dispose of disposers) {
+      try {
+        dispose();
+      } catch {
+        // Ignore stale disposer errors
+      }
+    }
+  };
+}
+
+function slugifyMapName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+}
+
+function buildMapShareUrl(slug: string): string {
+  if (typeof window === "undefined" || !window.location) {
+    return `/api/maps/${slug}.geolibre.json`;
+  }
+  const origin = window.location.origin;
+  const apiBase =
+    isLocalLoopbackHost() && window.location.port !== "8000" && window.location.port !== "8080"
+      ? "http://127.0.0.1:8000"
+      : origin;
+  const projectJsonUrl = `${apiBase}/api/maps/${encodeURIComponent(slug)}.geolibre.json`;
+  const appUrl = new URL(window.location.pathname, origin);
+  appUrl.searchParams.set("url", projectJsonUrl);
+  return appUrl.href;
+}
+
+function resolveProjectJsonFetchUrl(slug: string): string {
+  if (typeof window === "undefined" || !window.location) {
+    return `/api/maps/${slug}.geolibre.json`;
+  }
+  const apiBase =
+    isLocalLoopbackHost() && window.location.port !== "8000" && window.location.port !== "8080"
+      ? "http://127.0.0.1:8000"
+      : window.location.origin;
+  return `${apiBase}/api/maps/${encodeURIComponent(slug)}.geolibre.json`;
+}
+
+const HITACHI_LABEL_PREFIX = "hitachi-pmtiles-label-";
+
+/**
+ * Lightweight PMTiles-only label sync (`layer.type === "pmtiles"`).
+ * GeoParquet / GeoJSON layers already render labels natively via GeoLibre's `vector-layer-sync.ts`.
+ */
+function installPMTilesLabelSync(api: GeoLibreAppAPI): () => void {
+  const renderedSignature = new Map<string, string>();
+
+  const sync = () => {
+    const map = api.getMap?.();
+    const styleLayers: any[] | undefined = map?.getStyle?.()?.layers;
+    if (!map || typeof map.getLayer !== "function" || !Array.isArray(styleLayers)) return;
+
+    const basemapFont =
+      styleLayers.find((l) => l?.type === "symbol" && Array.isArray(l.layout?.["text-font"]))
+        ?.layout?.["text-font"] ?? ["Noto Sans Regular"];
+    const activeIds = new Set<string>();
+
+    for (const layer of useAppStore.getState().layers) {
+      if (layer.type !== "pmtiles" || map.getLayer(`layer-${layer.id}-label`)) continue;
+      const labelId = `${HITACHI_LABEL_PREFIX}${layer.id}`;
+      const labels = layer.style?.labels;
+      const field = labels?.field?.trim() ?? "";
+
+      if (!labels?.enabled || !field || layer.style?.extrusionEnabled) {
+        if (map.getLayer(labelId)) map.removeLayer(labelId);
+        renderedSignature.delete(labelId);
+        continue;
+      }
+
+      const nativeIds = (layer.metadata?.nativeLayerIds as string[] | undefined) ?? [];
+      const base = styleLayers.find((ml) => nativeIds.includes(ml.id) && ml.source);
+      if (!base?.source || !map.getSource(base.source)) continue;
+
+      const spec = {
+        id: labelId,
+        type: "symbol",
+        source: base.source,
+        ...(base["source-layer"] ? { "source-layer": base["source-layer"] } : {}),
+        minzoom: Math.max(layer.style?.minZoom ?? 0, labels.minZoom ?? 0),
+        maxzoom: Math.min(layer.style?.maxZoom ?? 24, labels.maxZoom ?? 24),
+        layout: {
+          visibility: layer.visible === false ? "none" : "visible",
+          "text-field": ["to-string", ["get", field]],
+          "text-font": basemapFont,
+          "text-size": Math.max(1, Number(labels.size ?? 13)),
+          "symbol-placement": labels.placement === "line" ? "line" : "point",
+          "text-allow-overlap": Boolean(labels.allowOverlap),
+          "text-anchor": labels.anchor || "center",
+        },
+        paint: {
+          "text-color": labels.color || "#111827",
+          "text-halo-color": labels.haloColor || "#ffffff",
+          "text-halo-width": Math.max(0, Number(labels.haloWidth ?? 1.5)),
+          "text-opacity": layer.opacity ?? 1,
+        },
+      };
+
+      const sig = JSON.stringify(spec);
+      if (renderedSignature.get(labelId) !== sig || !map.getLayer(labelId)) {
+        if (map.getLayer(labelId)) map.removeLayer(labelId);
+        map.addLayer(spec as any);
+        renderedSignature.set(labelId, sig);
+      } else {
+        // Keep the label layer above the PMTiles fill/line/circle layers after GeoLibre's own layer-sync moves them
+        map.moveLayer(labelId);
+      }
+      activeIds.add(labelId);
+    }
+
+    for (const id of [...renderedSignature.keys()]) {
+      if (!activeIds.has(id)) {
+        if (map.getLayer(id)) map.removeLayer(id);
+        renderedSignature.delete(id);
+      }
+    }
+  };
+
+  let queued = false;
+  const scheduleSync = () => {
+    if (queued) return;
+    queued = true;
+    queueMicrotask(() => {
+      queued = false;
+      sync();
+    });
+  };
+
+  const unsub = useAppStore.subscribe(scheduleSync);
+  scheduleSync();
+  return () => {
+    unsub();
+    const map = api.getMap?.();
+    for (const id of renderedSignature.keys()) {
+      if (map?.getLayer?.(id)) map.removeLayer(id);
+    }
+    renderedSignature.clear();
+  };
+}
+
 let unregisterPanel: (() => void) | null = null;
+let unregisterAssistantTools: (() => void) | null = null;
+let unregisterLabelSync: (() => void) | null = null;
 
 /**
  * Hitachi Energy Layer Management Plugin definition.
@@ -834,20 +1366,29 @@ export const maplibreHitachiEnergyPlugin: GeoLibrePlugin = {
   name: "Hitachi Energy Layers",
   version: "1.0.0",
   restoresPanelCollapseState: true,
-  
+
   activate(api) {
     // Hook our /api/sign backend into GeoLibre's native Cloud Storage URL signer
-    // and ensure the Portolan STAC catalog is registered in DuckDB + AI Assistant
+    // and ensure the Portolan STAC catalog + AI tools are registered
     installHitachiCloudSigner();
-    void ensurePortolanCatalogLoaded();
+    if (typeof window !== "undefined") {
+      void ensurePortolanCatalogLoaded();
+    }
+    unregisterAssistantTools?.();
+    unregisterAssistantTools = registerHitachiAssistantTools(api);
+    unregisterLabelSync?.();
+    unregisterLabelSync = installPMTilesLabelSync(api);
 
+    let activePanelTab: "layers" | "maps" = "layers";
     let currentSearchQuery = "";
     let activeCategoryFilter = "All";
-    // Default open categories for intuitive first-time experience
-    const expandedCategories = new Set<string>(["Infrastructure", "Administrative Boundaries", "Environment"]);
-    // Track which individual layer rows are expanded to show full description + screenshot preview
+    const expandedCategories = new Set<string>([
+      "Infrastructure",
+      "Administrative Boundaries",
+      "Environment",
+    ]);
     const expandedLayerIds = new Set<string>();
-    
+
     // Register the Right Panel UI in GeoLibre
     if (api.registerRightPanel) {
       unregisterPanel = api.registerRightPanel({
@@ -857,502 +1398,797 @@ export const maplibreHitachiEnergyPlugin: GeoLibrePlugin = {
         defaultWidth: 380,
         deactivatePluginOnClose: true,
         render(container) {
-        container.replaceChildren();
-        const panel = document.createElement("div");
-        panel.style.cssText =
-          "display:flex;flex-direction:column;gap:10px;padding:12px;height:100%;box-sizing:border-box;font-size:13px;color:hsl(var(--foreground));overflow:hidden;";
+          container.replaceChildren();
+          const panel = document.createElement("div");
+          panel.style.cssText =
+            "display:flex;flex-direction:column;gap:10px;padding:12px;height:100%;box-sizing:border-box;font-size:13px;color:hsl(var(--foreground));overflow:hidden;";
 
-        // 1. Search Box Container
-        const searchContainer = document.createElement("div");
-        searchContainer.style.cssText = "position:relative;width:100%;box-sizing:border-box;";
+          // Top Mode Switcher: Layers Catalog vs Private GCS Saved Maps
+          const tabBar = document.createElement("div");
+          tabBar.style.cssText =
+            "display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:3px;border-radius:7px;background:hsl(var(--muted)/0.6);border:1px solid hsl(var(--border)/0.7);flex-shrink:0;";
 
-        const searchInput = document.createElement("input");
-        searchInput.type = "text";
-        searchInput.placeholder = "Search layers (e.g. transmission, weather)...";
-        searchInput.value = currentSearchQuery;
-        searchInput.style.cssText =
-          "padding:8px 28px 8px 12px;border:1px solid hsl(var(--border));border-radius:6px;" +
-          "background:hsl(var(--background));color:hsl(var(--foreground));width:100%;box-sizing:border-box;font-size:12px;outline:none;";
-        
-        const clearBtn = document.createElement("button");
-        clearBtn.type = "button";
-        clearBtn.textContent = "✕";
-        clearBtn.style.cssText =
-          "position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:none;" +
-          "color:hsl(var(--muted-foreground));cursor:pointer;font-size:11px;padding:2px 4px;display:" +
-          (currentSearchQuery ? "block" : "none") + ";";
-        
-        searchContainer.append(searchInput, clearBtn);
-        panel.append(searchContainer);
+          const layersTabBtn = document.createElement("button");
+          layersTabBtn.type = "button";
+          layersTabBtn.textContent = "⚡ Catalog Layers";
 
-        // 1b. Category Filter Chips (scales cleanly to 100+ layers across categories)
-        const categoryChipsRow = document.createElement("div");
-        categoryChipsRow.style.cssText =
-          "display:flex;gap:4px;overflow-x:auto;padding-bottom:2px;flex-shrink:0;scrollbar-width:none;";
-        panel.append(categoryChipsRow);
+          const mapsTabBtn = document.createElement("button");
+          mapsTabBtn.type = "button";
+          mapsTabBtn.textContent = "💾 Saved Maps";
 
-        // 2. Summary Row with Match Counters and Expand/Collapse All Toggle
-        const headerRow = document.createElement("div");
-        headerRow.style.cssText =
-          "display:flex;justify-content:space-between;align-items:center;padding:0 2px;font-size:11px;color:hsl(var(--muted-foreground));";
-
-        const statsText = document.createElement("span");
-        const toggleAllBtn = document.createElement("button");
-        toggleAllBtn.type = "button";
-        toggleAllBtn.style.cssText =
-          "background:none;border:none;color:hsl(var(--primary));cursor:pointer;font-size:11px;padding:0;font-weight:500;";
-
-        headerRow.append(statsText, toggleAllBtn);
-        panel.append(headerRow);
-
-        // 3. Scrollable Results Area
-        const results = document.createElement("div");
-        results.style.cssText =
-          "display:flex;flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;flex-direction:column;gap:10px;padding-right:4px;padding-bottom:28px;";
-
-        let datasets: any[] = [];
-
-        // Load Portolan STAC catalog directly (serverless static STAC tree)
-        statsText.textContent = "Loading Portolan STAC catalog...";
-        void ensurePortolanCatalogLoaded().then((loaded) => {
-          if (loaded && loaded.datasets.length > 0) {
-            datasets = loaded.datasets;
-          }
-          renderDatasets();
-        });
-
-        const getCategoryIcon = (category: string) => {
-          switch (category.toLowerCase()) {
-            case "infrastructure": return "⚡";
-            case "administrative boundaries": return "🗺️";
-            case "environment": return "🌦️";
-            case "demographics": return "👥";
-            case "land use": return "🏞️";
-            default: return "📁";
-          }
-        };
-
-        const formatCompactCount = (n?: number) => {
-          if (typeof n !== "number") return "";
-          if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-          if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-          return String(n);
-        };
-
-        /**
-         * Renders the categorized accordion folders and compact layer rows according to search & category filters.
-         */
-        const renderDatasets = () => {
-          results.replaceChildren();
-          categoryChipsRow.replaceChildren();
-          const q = currentSearchQuery.trim().toLowerCase();
-
-          // Collect all available categories for filter chips
-          const allCategories = Array.from(
-            new Set(
-              datasets
-                .filter((d) => !d.title.includes("Stream") && !d.title.includes("Table"))
-                .map((d) => d.category || "General"),
-            ),
-          );
-
-          if (allCategories.length > 1) {
-            for (const chipCat of ["All", ...allCategories]) {
-              const isSelected = activeCategoryFilter === chipCat;
-              const chip = document.createElement("button");
-              chip.type = "button";
-              chip.textContent = chipCat === "All" ? "All" : `${getCategoryIcon(chipCat)} ${chipCat}`;
-              chip.style.cssText =
-                "padding:3px 8px;border-radius:12px;font-size:11px;font-weight:500;white-space:nowrap;cursor:pointer;transition:all 0.12s ease;border:1px solid " +
-                (isSelected
-                  ? "hsl(var(--primary));background:hsl(var(--primary));color:hsl(var(--primary-foreground));"
-                  : "hsl(var(--border));background:hsl(var(--muted)/0.35);color:hsl(var(--muted-foreground));");
-              chip.onclick = () => {
-                activeCategoryFilter = chipCat;
-                renderDatasets();
-              };
-              categoryChipsRow.append(chip);
-            }
-          }
-
-          // Group datasets by category
-          const categoriesMap = new Map<string, any[]>();
-          let totalVisibleDatasets = 0;
-
-          for (const dataset of datasets) {
-            // Exclude helper/internal tables
-            if (dataset.title.includes("Stream") || dataset.title.includes("Table")) continue;
-
-            const category = dataset.category || "General";
-            if (activeCategoryFilter !== "All" && category !== activeCategoryFilter) continue;
-
-            const matchesSearch = !q ||
-              dataset.title.toLowerCase().includes(q) ||
-              dataset.description.toLowerCase().includes(q) ||
-              category.toLowerCase().includes(q) ||
-              (Array.isArray(dataset.keywords) && dataset.keywords.some((kw: string) => kw.toLowerCase().includes(q))) ||
-              (dataset.formats && dataset.formats.some((f: any) => f.label.toLowerCase().includes(q)));
-
-            if (matchesSearch) {
-              if (!categoriesMap.has(category)) {
-                categoriesMap.set(category, []);
-              }
-              categoriesMap.get(category)!.push(dataset);
-              totalVisibleDatasets++;
-            }
-          }
-
-          // Update header statistics
-          const totalCategories = categoriesMap.size;
-          statsText.textContent = q
-            ? `${totalVisibleDatasets} layer${totalVisibleDatasets === 1 ? "" : "s"} in ${totalCategories} categor${totalCategories === 1 ? "y" : "ies"}`
-            : `${totalVisibleDatasets} layer${totalVisibleDatasets === 1 ? "" : "s"} • Click row for preview & details`;
-
-          // Update Expand / Collapse All control
-          const allExpanded = Array.from(categoriesMap.keys()).every((cat) => expandedCategories.has(cat));
-          toggleAllBtn.textContent = allExpanded ? "Collapse all" : "Expand all";
-          toggleAllBtn.onclick = () => {
-            if (allExpanded) {
-              expandedCategories.clear();
-            } else {
-              for (const cat of categoriesMap.keys()) expandedCategories.add(cat);
-            }
-            renderDatasets();
+          const styleTabBtn = (btn: HTMLButtonElement, active: boolean) => {
+            btn.style.cssText =
+              "padding:5px 8px;border-radius:5px;border:none;font-size:11.5px;font-weight:600;cursor:pointer;transition:all 0.12s ease;" +
+              (active
+                ? "background:hsl(var(--background));color:hsl(var(--foreground));box-shadow:0 1px 2px rgba(0,0,0,0.08);"
+                : "background:transparent;color:hsl(var(--muted-foreground));");
           };
 
-          // Handle Empty Results State
-          if (totalVisibleDatasets === 0) {
-            const emptyState = document.createElement("div");
-            emptyState.style.cssText =
-              "display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 16px;text-align:center;color:hsl(var(--muted-foreground));gap:6px;";
-            emptyState.innerHTML = `<div style="font-size:24px;">🔍</div><div style="font-weight:500;">No matching layers</div><div style="font-size:11px;">Try searching for "transmission", "weather", or "census"</div>`;
-            results.append(emptyState);
-            return;
-          }
+          tabBar.append(layersTabBtn, mapsTabBtn);
+          panel.append(tabBar);
 
-          // Render Category Folders (Accordions)
-          for (const [category, items] of categoriesMap.entries()) {
-            // Auto-expand all matching folders during an active search query or single-category filter
-            const isExpanded = q || activeCategoryFilter !== "All" ? true : expandedCategories.has(category);
+          // Container for the Catalog Layers view
+          const layersView = document.createElement("div");
+          layersView.style.cssText =
+            "display:flex;flex-direction:column;gap:10px;flex:1 1 auto;min-height:0;overflow:hidden;";
 
-            const folder = document.createElement("div");
-            folder.style.cssText =
-              "display:flex;flex-direction:column;flex-shrink:0;border:1px solid hsl(var(--border)/0.8);border-radius:6px;background:hsl(var(--card));overflow:hidden;";
+          // Container for the Saved Maps (GCS) view
+          const savedMapsView = document.createElement("div");
+          savedMapsView.style.cssText =
+            "display:none;flex-direction:column;gap:10px;flex:1 1 auto;min-height:0;overflow:hidden;";
 
-            // Folder Header Button
-            const folderHeader = document.createElement("button");
-            folderHeader.type = "button";
-            folderHeader.style.cssText =
-              "display:flex;align-items:center;justify-content:space-between;width:100%;flex-shrink:0;padding:7px 10px;" +
-              "background:hsl(var(--muted)/0.4);border:none;border-bottom:" +
-              (isExpanded ? "1px solid hsl(var(--border)/0.6);" : "none;") +
-              "color:hsl(var(--foreground));cursor:pointer;text-align:left;font-size:12px;font-weight:600;gap:8px;transition:background 0.15s ease;";
+          panel.append(layersView, savedMapsView);
 
-            folderHeader.onmouseenter = () => { folderHeader.style.background = "hsl(var(--muted)/0.7)"; };
-            folderHeader.onmouseleave = () => { folderHeader.style.background = "hsl(var(--muted)/0.4)"; };
+          // -----------------------------------------------------------------
+          // TAB 1: Catalog Layers UI
+          // -----------------------------------------------------------------
+          const searchContainer = document.createElement("div");
+          searchContainer.style.cssText = "position:relative;width:100%;box-sizing:border-box;";
 
-            const leftHeader = document.createElement("div");
-            leftHeader.style.cssText = "display:flex;align-items:center;gap:6px;min-width:0;flex:1;";
+          const searchInput = document.createElement("input");
+          searchInput.type = "text";
+          searchInput.placeholder = "Search layers (e.g. transmission, weather)...";
+          searchInput.value = currentSearchQuery;
+          searchInput.style.cssText =
+            "padding:8px 28px 8px 12px;border:1px solid hsl(var(--border));border-radius:6px;" +
+            "background:hsl(var(--background));color:hsl(var(--foreground));width:100%;box-sizing:border-box;font-size:12px;outline:none;";
 
-            const chevron = document.createElement("span");
-            chevron.innerHTML = isExpanded
-              ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>`
-              : `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>`;
-            chevron.style.cssText = "display:inline-flex;align-items:center;justify-content:center;color:hsl(var(--muted-foreground));";
+          const clearBtn = document.createElement("button");
+          clearBtn.type = "button";
+          clearBtn.textContent = "✕";
+          clearBtn.style.cssText =
+            "position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:none;" +
+            "color:hsl(var(--muted-foreground));cursor:pointer;font-size:11px;padding:2px 4px;display:" +
+            (currentSearchQuery ? "block" : "none") +
+            ";";
 
-            const icon = document.createElement("span");
-            icon.textContent = getCategoryIcon(category);
-            icon.style.cssText = "font-size:13px;";
+          searchContainer.append(searchInput, clearBtn);
+          layersView.append(searchContainer);
 
-            const title = document.createElement("span");
-            title.textContent = category;
-            title.style.cssText = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+          const categoryChipsRow = document.createElement("div");
+          categoryChipsRow.style.cssText =
+            "display:flex;gap:4px;overflow-x:auto;padding-bottom:2px;flex-shrink:0;scrollbar-width:none;";
+          layersView.append(categoryChipsRow);
 
-            leftHeader.append(chevron, icon, title);
+          const headerRow = document.createElement("div");
+          headerRow.style.cssText =
+            "display:flex;justify-content:space-between;align-items:center;padding:0 2px;font-size:11px;color:hsl(var(--muted-foreground));";
 
-            const countBadge = document.createElement("span");
-            countBadge.textContent = String(items.length);
-            countBadge.style.cssText =
-              "font-size:10px;font-weight:600;color:hsl(var(--muted-foreground));background:hsl(var(--muted));padding:1px 7px;border-radius:10px;flex-shrink:0;";
+          const statsText = document.createElement("span");
+          const toggleAllBtn = document.createElement("button");
+          toggleAllBtn.type = "button";
+          toggleAllBtn.style.cssText =
+            "background:none;border:none;color:hsl(var(--primary));cursor:pointer;font-size:11px;padding:0;font-weight:500;";
 
-            folderHeader.append(leftHeader, countBadge);
+          headerRow.append(statsText, toggleAllBtn);
+          layersView.append(headerRow);
 
-            folderHeader.onclick = () => {
-              if (expandedCategories.has(category)) {
-                expandedCategories.delete(category);
+          const results = document.createElement("div");
+          results.style.cssText =
+            "display:flex;flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;flex-direction:column;gap:10px;padding-right:4px;padding-bottom:28px;";
+          layersView.append(results);
+
+          let datasets: any[] = [];
+
+          statsText.textContent = "Loading Portolan STAC catalog...";
+          void ensurePortolanCatalogLoaded().then((loaded) => {
+            if (loaded && loaded.datasets.length > 0) {
+              datasets = loaded.datasets;
+            }
+            renderDatasets();
+          });
+
+          const getCategoryIcon = (category: string) => {
+            const key = category.trim().toLowerCase().replace(/[_-]+/g, " ");
+            switch (key) {
+              case "infrastructure":
+              case "electric":
+              case "transmission":
+                return "⚡";
+              case "administrative boundaries":
+              case "boundaries":
+                return "🗺️";
+              case "environment":
+              case "climate":
+              case "weather":
+                return "🌦️";
+              case "demographics":
+                return "👥";
+              case "land use":
+                return "🏞️";
+              case "iso market indicators":
+              case "market indicators":
+              case "markets":
+                return "📈";
+              case "reference":
+              case "data centers":
+                return "🏢";
+              case "natural gas":
+              case "oil and gas":
+                return "🔥";
+              case "renewables":
+                return "☀️";
+              default:
+                return "📁";
+            }
+          };
+
+          const formatCompactCount = (n?: number) => {
+            if (typeof n !== "number") return "";
+            if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+            if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+            return String(n);
+          };
+
+          const renderDatasets = () => {
+            results.replaceChildren();
+            categoryChipsRow.replaceChildren();
+            const q = currentSearchQuery.trim().toLowerCase();
+
+            const allCategories = Array.from(
+              new Set(
+                datasets
+                  .filter((d) => !d.title.includes("Stream") && !d.title.includes("Table"))
+                  .map((d) => d.category || "General"),
+              ),
+            );
+
+            if (allCategories.length > 1) {
+              for (const chipCat of ["All", ...allCategories]) {
+                const isSelected = activeCategoryFilter === chipCat;
+                const chip = document.createElement("button");
+                chip.type = "button";
+                chip.textContent = chipCat === "All" ? "All" : `${getCategoryIcon(chipCat)} ${chipCat}`;
+                chip.style.cssText =
+                  "padding:3px 8px;border-radius:12px;font-size:11px;font-weight:500;white-space:nowrap;cursor:pointer;transition:all 0.12s ease;border:1px solid " +
+                  (isSelected
+                    ? "hsl(var(--primary));background:hsl(var(--primary));color:hsl(var(--primary-foreground));"
+                    : "hsl(var(--border));background:hsl(var(--muted)/0.35);color:hsl(var(--muted-foreground));");
+                chip.onclick = () => {
+                  activeCategoryFilter = chipCat;
+                  renderDatasets();
+                };
+                categoryChipsRow.append(chip);
+              }
+            }
+
+            const categoriesMap = new Map<string, any[]>();
+            let totalVisibleDatasets = 0;
+
+            for (const dataset of datasets) {
+              if (dataset.title.includes("Stream") || dataset.title.includes("Table")) continue;
+
+              const category = dataset.category || "General";
+              if (activeCategoryFilter !== "All" && category !== activeCategoryFilter) continue;
+
+              const matchesSearch =
+                !q ||
+                dataset.title.toLowerCase().includes(q) ||
+                dataset.description.toLowerCase().includes(q) ||
+                category.toLowerCase().includes(q) ||
+                (Array.isArray(dataset.keywords) &&
+                  dataset.keywords.some((kw: string) => kw.toLowerCase().includes(q))) ||
+                (dataset.formats &&
+                  dataset.formats.some((f: any) => f.label.toLowerCase().includes(q)));
+
+              if (matchesSearch) {
+                if (!categoriesMap.has(category)) {
+                  categoriesMap.set(category, []);
+                }
+                categoriesMap.get(category)!.push(dataset);
+                totalVisibleDatasets++;
+              }
+            }
+
+            const totalCategories = categoriesMap.size;
+            statsText.textContent = q
+              ? `${totalVisibleDatasets} layer${totalVisibleDatasets === 1 ? "" : "s"} in ${totalCategories} categor${totalCategories === 1 ? "y" : "ies"}`
+              : `${totalVisibleDatasets} layer${totalVisibleDatasets === 1 ? "" : "s"} • Click row for preview & details`;
+
+            const allExpanded = Array.from(categoriesMap.keys()).every((cat) =>
+              expandedCategories.has(cat),
+            );
+            toggleAllBtn.textContent = allExpanded ? "Collapse all" : "Expand all";
+            toggleAllBtn.onclick = () => {
+              if (allExpanded) {
+                expandedCategories.clear();
               } else {
-                expandedCategories.add(category);
+                for (const cat of categoriesMap.keys()) expandedCategories.add(cat);
               }
               renderDatasets();
             };
 
-            folder.append(folderHeader);
-
-            // Folder Child Compact Layer Rows (Designed for 100+ layers)
-            if (isExpanded) {
-              const itemsList = document.createElement("div");
-              itemsList.style.cssText = "display:flex;flex-direction:column;flex-shrink:0;divide-y:1px solid hsl(var(--border)/0.4);";
-
-              items.forEach((dataset, idx) => {
-                const layerKey = dataset.id || dataset.title;
-                const isRowExpanded = expandedLayerIds.has(layerKey);
-
-                const itemContainer = document.createElement("article");
-                itemContainer.style.cssText =
-                  "display:flex;flex-direction:column;flex-shrink:0;background:hsl(var(--background));" +
-                  (idx > 0 ? "border-top:1px solid hsl(var(--border)/0.45);" : "");
-
-                // Compact Single-Line Row (~38px tall)
-                const compactRow = document.createElement("div");
-                compactRow.style.cssText =
-                  "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;cursor:pointer;transition:background 0.12s ease;";
-                compactRow.onmouseenter = () => { compactRow.style.background = "hsl(var(--muted)/0.25)"; };
-                compactRow.onmouseleave = () => { compactRow.style.background = "transparent"; };
-
-                // Left side: 28x28 mini thumbnail swatch + Title + feature count badge
-                const rowLeft = document.createElement("div");
-                rowLeft.style.cssText = "display:flex;align-items:center;gap:8px;min-width:0;flex:1;";
-
-                const miniThumb = document.createElement("div");
-                miniThumb.style.cssText =
-                  "width:28px;height:28px;border-radius:4px;overflow:hidden;border:1px solid hsl(var(--border)/0.7);" +
-                  "background:hsl(var(--muted)/0.4);display:flex;align-items:center;justify-content:center;flex-shrink:0;font-size:11px;color:hsl(var(--muted-foreground));";
-                if (dataset.thumbnailUrl) {
-                  const img = document.createElement("img");
-                  img.src = dataset.thumbnailUrl;
-                  img.alt = "";
-                  img.loading = "lazy";
-                  img.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;";
-                  img.onerror = () => {
-                    miniThumb.textContent = "🗺️";
-                  };
-                  miniThumb.append(img);
-                } else {
-                  miniThumb.textContent = "🗺️";
-                }
-
-                const titleBlock = document.createElement("div");
-                titleBlock.style.cssText = "display:flex;align-items:center;gap:5px;min-width:0;flex:1;";
-
-                const cardTitle = document.createElement("span");
-                cardTitle.textContent = dataset.title;
-                cardTitle.title = dataset.title;
-                cardTitle.style.cssText =
-                  "font-size:12px;font-weight:600;color:hsl(var(--foreground));white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
-                titleBlock.append(cardTitle);
-
-                const countStr = formatCompactCount(dataset.featureCount);
-                if (countStr) {
-                  const featBadge = document.createElement("span");
-                  featBadge.textContent = countStr;
-                  featBadge.title = `${dataset.featureCount?.toLocaleString()} features`;
-                  featBadge.style.cssText =
-                    "font-size:9px;font-weight:500;color:hsl(var(--muted-foreground));background:hsl(var(--muted)/0.7);padding:1px 5px;border-radius:4px;flex-shrink:0;";
-                  titleBlock.append(featBadge);
-                }
-
-                rowLeft.append(miniThumb, titleBlock);
-
-                // Right side: Compact 1-click format pills (+ Tiles, + Parquet) + info toggle chevron
-                const rowRight = document.createElement("div");
-                rowRight.style.cssText = "display:flex;align-items:center;gap:4px;flex-shrink:0;";
-
-                let isFirst = true;
-                for (const format of dataset.formats) {
-                  const shortLabel =
-                    format.label === "Vector Tiles"
-                      ? "+ Tiles"
-                      : format.label === "GeoParquet"
-                        ? "+ Parquet"
-                        : `+ ${format.label}`;
-
-                  const btn = document.createElement("button");
-                  btn.type = "button";
-                  btn.textContent = shortLabel;
-                  btn.title = `Add ${dataset.title} (${format.label})`;
-                  btn.style.cssText =
-                    (isFirst
-                      ? "background:hsl(var(--primary));color:hsl(var(--primary-foreground));border:1px solid hsl(var(--primary));"
-                      : "background:hsl(var(--secondary));color:hsl(var(--secondary-foreground));border:1px solid hsl(var(--border));") +
-                    "padding:3px 7px;border-radius:4px;cursor:pointer;font-size:10px;font-weight:600;line-height:1.2;white-space:nowrap;";
-
-                  btn.addEventListener("click", async (ev) => {
-                    ev.stopPropagation();
-                    const originalText = btn.textContent;
-                    btn.textContent = "...";
-                    btn.disabled = true;
-                    btn.style.opacity = "0.7";
-
-                    try {
-                      const originalUrl = format.layer.url || format.layer.source?.url;
-                      if (originalUrl) {
-                        const cloudUri = toHitachiCloudUri(originalUrl);
-                        const map = api.getMap?.();
-                        const existingMapLayers = new Set(map?.getStyle()?.layers?.map((l: any) => l.id) || []);
-
-                        let signedVectorUrl: string | undefined;
-                        if (
-                          format.label === "Vector Tiles" ||
-                          format.layer?.type === "pmtiles" ||
-                          format.layer?.source?.type === "vector"
-                        ) {
-                          await addPMTilesLayerFromUrl(api, cloudUri, { fit: false });
-                        } else if (
-                          format.label.toLowerCase().includes("cog") ||
-                          format.label.toLowerCase().includes("raster") ||
-                          format.label.toLowerCase().includes("geotiff") ||
-                          format.layer?.type === "raster" ||
-                          format.layer?.type === "cog" ||
-                          cloudUri.toLowerCase().endsWith(".tif") ||
-                          cloudUri.toLowerCase().endsWith(".tiff")
-                        ) {
-                          if (typeof api.addCogLayer === "function") {
-                            await api.addCogLayer(dataset.title, cloudUri, {
-                              opacity: format.layer?.opacity ?? 1,
-                            });
-                          }
-                          return;
-                        } else {
-                          signedVectorUrl = await resolveReadableUrl(cloudUri);
-                          await addVectorLayerFromUrl(api, signedVectorUrl, {
-                            name: dataset.title,
-                            fitBounds: false,
-                            visible: true,
-                            opacity: format.layer?.opacity ?? 1,
-                            style: buildHitachiVectorControlStyle(format),
-                          });
-                        }
-
-                        applyHitachiLayerStyling(api, dataset, format, cloudUri, existingMapLayers, signedVectorUrl);
-                      }
-                    } catch (e) {
-                      console.error("[Hitachi Plugin] Failed to load layer", e);
-                      alert("Failed to load layer. Check console.");
-                    } finally {
-                      btn.textContent = originalText;
-                      btn.disabled = false;
-                      btn.style.opacity = "1";
-                    }
-                  });
-
-                  rowRight.append(btn);
-                  isFirst = false;
-                }
-
-                const infoCaret = document.createElement("span");
-                infoCaret.textContent = isRowExpanded ? "▴" : "▾";
-                infoCaret.title = isRowExpanded ? "Hide layer details" : "Show preview & metadata";
-                infoCaret.style.cssText =
-                  "font-size:10px;color:hsl(var(--muted-foreground));padding:0 2px;user-select:none;";
-                rowRight.append(infoCaret);
-
-                compactRow.onclick = () => {
-                  if (expandedLayerIds.has(layerKey)) {
-                    expandedLayerIds.delete(layerKey);
-                  } else {
-                    expandedLayerIds.add(layerKey);
-                  }
-                  renderDatasets();
-                };
-
-                compactRow.append(rowLeft, rowRight);
-                itemContainer.append(compactRow);
-
-                // Expandable Detail Drawer (only shown when user clicks a row)
-                if (isRowExpanded) {
-                  const drawer = document.createElement("div");
-                  drawer.style.cssText =
-                    "display:flex;gap:10px;padding:6px 10px 10px 10px;background:hsl(var(--muted)/0.18);border-top:1px dashed hsl(var(--border)/0.5);align-items:flex-start;";
-
-                  if (dataset.thumbnailUrl) {
-                    const previewLink = document.createElement("a");
-                    previewLink.href = dataset.thumbnailUrl;
-                    previewLink.target = "_blank";
-                    previewLink.rel = "noopener noreferrer";
-                    previewLink.title = "Click to view full thumbnail";
-                    previewLink.style.cssText =
-                      "width:96px;height:64px;border-radius:4px;overflow:hidden;border:1px solid hsl(var(--border)/0.7);background:hsl(var(--muted)/0.4);flex-shrink:0;display:block;";
-                    const previewImg = document.createElement("img");
-                    previewImg.src = dataset.thumbnailUrl;
-                    previewImg.alt = `${dataset.title} preview`;
-                    previewImg.loading = "lazy";
-                    previewImg.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;";
-                    previewImg.onerror = () => {
-                      previewLink.style.display = "none";
-                    };
-                    previewLink.append(previewImg);
-                    drawer.append(previewLink);
-                  }
-
-                  const metaCol = document.createElement("div");
-                  metaCol.style.cssText = "display:flex;flex-direction:column;gap:5px;min-width:0;flex:1;";
-
-                  const desc = document.createElement("p");
-                  desc.textContent = dataset.description || "No description provided.";
-                  desc.style.cssText = "margin:0;font-size:11px;color:hsl(var(--muted-foreground));line-height:1.35;";
-                  metaCol.append(desc);
-
-                  const metaTags = document.createElement("div");
-                  metaTags.style.cssText = "display:flex;flex-wrap:wrap;gap:4px;";
-                  const pillTexts = [
-                    dataset.geometryType,
-                    dataset.featureCount != null ? `${dataset.featureCount.toLocaleString()} rows` : undefined,
-                    dataset.zoomRange,
-                    dataset.fieldCount ? `${dataset.fieldCount} cols` : undefined,
-                  ].filter(Boolean) as string[];
-
-                  for (const text of pillTexts) {
-                    const tag = document.createElement("span");
-                    tag.textContent = text;
-                    tag.style.cssText =
-                      "font-size:9.5px;color:hsl(var(--foreground)/0.8);background:hsl(var(--muted));padding:1px 6px;border-radius:4px;border:1px solid hsl(var(--border)/0.6);";
-                    metaTags.append(tag);
-                  }
-                  if (pillTexts.length > 0) {
-                    metaCol.append(metaTags);
-                  }
-
-                  drawer.append(metaCol);
-                  itemContainer.append(drawer);
-                }
-
-                itemsList.append(itemContainer);
-              });
-
-              folder.append(itemsList);
+            if (totalVisibleDatasets === 0) {
+              const emptyState = document.createElement("div");
+              emptyState.style.cssText =
+                "display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 16px;text-align:center;color:hsl(var(--muted-foreground));gap:6px;";
+              emptyState.innerHTML = `<div style="font-size:24px;">🔍</div><div style="font-weight:500;">No matching layers</div><div style="font-size:11px;">Try searching for "transmission", "weather", or "census"</div>`;
+              results.append(emptyState);
+              return;
             }
 
-            results.append(folder);
-          }
-        };
+            for (const [category, items] of categoriesMap.entries()) {
+              const isExpanded =
+                q || activeCategoryFilter !== "All" ? true : expandedCategories.has(category);
 
-        // Real-time search input listener
-        searchInput.addEventListener("input", (e) => {
-          currentSearchQuery = (e.target as HTMLInputElement).value;
-          clearBtn.style.display = currentSearchQuery ? "block" : "none";
+              const folder = document.createElement("div");
+              folder.style.cssText =
+                "display:flex;flex-direction:column;flex-shrink:0;border:1px solid hsl(var(--border)/0.8);border-radius:6px;background:hsl(var(--card));overflow:hidden;";
+
+              const folderHeader = document.createElement("button");
+              folderHeader.type = "button";
+              folderHeader.style.cssText =
+                "display:flex;align-items:center;justify-content:space-between;width:100%;flex-shrink:0;padding:7px 10px;" +
+                "background:hsl(var(--muted)/0.4);border:none;border-bottom:" +
+                (isExpanded ? "1px solid hsl(var(--border)/0.6);" : "none;") +
+                "color:hsl(var(--foreground));cursor:pointer;text-align:left;font-size:12px;font-weight:600;gap:8px;transition:background 0.15s ease;";
+
+              folderHeader.onmouseenter = () => {
+                folderHeader.style.background = "hsl(var(--muted)/0.7)";
+              };
+              folderHeader.onmouseleave = () => {
+                folderHeader.style.background = "hsl(var(--muted)/0.4)";
+              };
+
+              const leftHeader = document.createElement("div");
+              leftHeader.style.cssText = "display:flex;align-items:center;gap:6px;min-width:0;flex:1;";
+
+              const chevron = document.createElement("span");
+              chevron.innerHTML = isExpanded
+                ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>`
+                : `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>`;
+              chevron.style.cssText =
+                "display:inline-flex;align-items:center;justify-content:center;color:hsl(var(--muted-foreground));";
+
+              const icon = document.createElement("span");
+              icon.textContent = getCategoryIcon(category);
+              icon.style.cssText = "font-size:13px;";
+
+              const title = document.createElement("span");
+              title.textContent = category;
+              title.style.cssText = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+
+              leftHeader.append(chevron, icon, title);
+
+              const countBadge = document.createElement("span");
+              countBadge.textContent = String(items.length);
+              countBadge.style.cssText =
+                "font-size:10px;font-weight:600;color:hsl(var(--muted-foreground));background:hsl(var(--muted));padding:1px 7px;border-radius:10px;flex-shrink:0;";
+
+              folderHeader.append(leftHeader, countBadge);
+
+              folderHeader.onclick = () => {
+                if (expandedCategories.has(category)) {
+                  expandedCategories.delete(category);
+                } else {
+                  expandedCategories.add(category);
+                }
+                renderDatasets();
+              };
+
+              folder.append(folderHeader);
+
+              if (isExpanded) {
+                const itemsList = document.createElement("div");
+                itemsList.style.cssText =
+                  "display:flex;flex-direction:column;flex-shrink:0;divide-y:1px solid hsl(var(--border)/0.4);";
+
+                items.forEach((dataset, idx) => {
+                  const layerKey = dataset.id || dataset.title;
+                  const isRowExpanded = expandedLayerIds.has(layerKey);
+
+                  const itemContainer = document.createElement("article");
+                  itemContainer.style.cssText =
+                    "display:flex;flex-direction:column;flex-shrink:0;background:hsl(var(--background));" +
+                    (idx > 0 ? "border-top:1px solid hsl(var(--border)/0.45);" : "");
+
+                  const compactRow = document.createElement("div");
+                  compactRow.style.cssText =
+                    "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;cursor:pointer;transition:background 0.12s ease;";
+                  compactRow.onmouseenter = () => {
+                    compactRow.style.background = "hsl(var(--muted)/0.25)";
+                  };
+                  compactRow.onmouseleave = () => {
+                    compactRow.style.background = "transparent";
+                  };
+
+                  const rowLeft = document.createElement("div");
+                  rowLeft.style.cssText = "display:flex;align-items:center;gap:8px;min-width:0;flex:1;";
+
+                  const miniThumb = document.createElement("div");
+                  miniThumb.style.cssText =
+                    "width:28px;height:28px;border-radius:4px;overflow:hidden;border:1px solid hsl(var(--border)/0.7);" +
+                    "background:hsl(var(--muted)/0.4);display:flex;align-items:center;justify-content:center;flex-shrink:0;font-size:11px;color:hsl(var(--muted-foreground));";
+                  if (dataset.thumbnailUrl) {
+                    const img = document.createElement("img");
+                    img.src = dataset.thumbnailUrl;
+                    img.alt = "";
+                    img.loading = "lazy";
+                    img.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;";
+                    img.onerror = () => {
+                      miniThumb.textContent = "🗺️";
+                    };
+                    miniThumb.append(img);
+                  } else {
+                    miniThumb.textContent = "🗺️";
+                  }
+
+                  const titleBlock = document.createElement("div");
+                  titleBlock.style.cssText =
+                    "display:flex;align-items:center;gap:5px;min-width:0;flex:1;";
+
+                  const cardTitle = document.createElement("span");
+                  cardTitle.textContent = dataset.title;
+                  cardTitle.title = dataset.title;
+                  cardTitle.style.cssText =
+                    "font-size:12px;font-weight:600;color:hsl(var(--foreground));white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+                  titleBlock.append(cardTitle);
+
+                  const countStr = formatCompactCount(dataset.featureCount);
+                  if (countStr) {
+                    const featBadge = document.createElement("span");
+                    featBadge.textContent = countStr;
+                    featBadge.title = `${dataset.featureCount?.toLocaleString()} features`;
+                    featBadge.style.cssText =
+                      "font-size:9px;font-weight:500;color:hsl(var(--muted-foreground));background:hsl(var(--muted)/0.7);padding:1px 5px;border-radius:4px;flex-shrink:0;";
+                    titleBlock.append(featBadge);
+                  }
+
+                  rowLeft.append(miniThumb, titleBlock);
+
+                  const rowRight = document.createElement("div");
+                  rowRight.style.cssText = "display:flex;align-items:center;gap:4px;flex-shrink:0;";
+
+                  let isFirst = true;
+                  for (const format of dataset.formats) {
+                    const shortLabel =
+                      format.label === "Vector Tiles"
+                        ? "+ Tiles"
+                        : format.label === "GeoParquet"
+                          ? "+ Parquet"
+                          : `+ ${format.label}`;
+
+                    const btn = document.createElement("button");
+                    btn.type = "button";
+                    btn.textContent = shortLabel;
+                    btn.title = `Add ${dataset.title} (${format.label})`;
+                    btn.style.cssText =
+                      (isFirst
+                        ? "background:hsl(var(--primary));color:hsl(var(--primary-foreground));border:1px solid hsl(var(--primary));"
+                        : "background:hsl(var(--secondary));color:hsl(var(--secondary-foreground));border:1px solid hsl(var(--border));") +
+                      "padding:3px 7px;border-radius:4px;cursor:pointer;font-size:10px;font-weight:600;line-height:1.2;white-space:nowrap;";
+
+                    btn.addEventListener("click", async (ev) => {
+                      ev.stopPropagation();
+                      const originalText = btn.textContent;
+                      btn.textContent = "...";
+                      btn.disabled = true;
+                      btn.style.opacity = "0.7";
+
+                      try {
+                        await addCatalogDatasetFormatToMap(api, dataset, format);
+                      } catch (e) {
+                        console.error("[Hitachi Plugin] Failed to load layer", e);
+                        alert("Failed to load layer. Check console.");
+                      } finally {
+                        btn.textContent = originalText;
+                        btn.disabled = false;
+                        btn.style.opacity = "1";
+                      }
+                    });
+
+                    rowRight.append(btn);
+                    isFirst = false;
+                  }
+
+                  const infoCaret = document.createElement("span");
+                  infoCaret.textContent = isRowExpanded ? "▴" : "▾";
+                  infoCaret.title = isRowExpanded ? "Hide layer details" : "Show preview & metadata";
+                  infoCaret.style.cssText =
+                    "font-size:10px;color:hsl(var(--muted-foreground));padding:0 2px;user-select:none;";
+                  rowRight.append(infoCaret);
+
+                  compactRow.onclick = () => {
+                    if (expandedLayerIds.has(layerKey)) {
+                      expandedLayerIds.delete(layerKey);
+                    } else {
+                      expandedLayerIds.add(layerKey);
+                    }
+                    renderDatasets();
+                  };
+
+                  compactRow.append(rowLeft, rowRight);
+                  itemContainer.append(compactRow);
+
+                  if (isRowExpanded) {
+                    const drawer = document.createElement("div");
+                    drawer.style.cssText =
+                      "display:flex;gap:10px;padding:6px 10px 10px 10px;background:hsl(var(--muted)/0.18);border-top:1px dashed hsl(var(--border)/0.5);align-items:flex-start;";
+
+                    if (dataset.thumbnailUrl) {
+                      const previewLink = document.createElement("a");
+                      previewLink.href = dataset.thumbnailUrl;
+                      previewLink.target = "_blank";
+                      previewLink.rel = "noopener noreferrer";
+                      previewLink.title = "Click to view full thumbnail";
+                      previewLink.style.cssText =
+                        "width:96px;height:64px;border-radius:4px;overflow:hidden;border:1px solid hsl(var(--border)/0.7);background:hsl(var(--muted)/0.4);flex-shrink:0;display:block;";
+                      const previewImg = document.createElement("img");
+                      previewImg.src = dataset.thumbnailUrl;
+                      previewImg.alt = `${dataset.title} preview`;
+                      previewImg.loading = "lazy";
+                      previewImg.style.cssText =
+                        "width:100%;height:100%;object-fit:cover;display:block;";
+                      previewImg.onerror = () => {
+                        previewLink.style.display = "none";
+                      };
+                      previewLink.append(previewImg);
+                      drawer.append(previewLink);
+                    }
+
+                    const metaCol = document.createElement("div");
+                    metaCol.style.cssText =
+                      "display:flex;flex-direction:column;gap:5px;min-width:0;flex:1;";
+
+                    const desc = document.createElement("p");
+                    desc.textContent = dataset.description || "No description provided.";
+                    desc.style.cssText =
+                      "margin:0;font-size:11px;color:hsl(var(--muted-foreground));line-height:1.35;";
+                    metaCol.append(desc);
+
+                    const metaTags = document.createElement("div");
+                    metaTags.style.cssText = "display:flex;flex-wrap:wrap;gap:4px;";
+                    const pillTexts = [
+                      dataset.geometryType,
+                      dataset.featureCount != null
+                        ? `${dataset.featureCount.toLocaleString()} rows`
+                        : undefined,
+                      dataset.zoomRange,
+                      dataset.fieldCount ? `${dataset.fieldCount} cols` : undefined,
+                    ].filter(Boolean) as string[];
+
+                    for (const text of pillTexts) {
+                      const tag = document.createElement("span");
+                      tag.textContent = text;
+                      tag.style.cssText =
+                        "font-size:9.5px;color:hsl(var(--foreground)/0.8);background:hsl(var(--muted));padding:1px 6px;border-radius:4px;border:1px solid hsl(var(--border)/0.6);";
+                      metaTags.append(tag);
+                    }
+                    if (pillTexts.length > 0) {
+                      metaCol.append(metaTags);
+                    }
+
+                    drawer.append(metaCol);
+                    itemContainer.append(drawer);
+                  }
+
+                  itemsList.append(itemContainer);
+                });
+
+                folder.append(itemsList);
+              }
+
+              results.append(folder);
+            }
+          };
+
+          searchInput.addEventListener("input", (e) => {
+            currentSearchQuery = (e.target as HTMLInputElement).value;
+            clearBtn.style.display = currentSearchQuery ? "block" : "none";
+            renderDatasets();
+          });
+
+          clearBtn.addEventListener("click", () => {
+            currentSearchQuery = "";
+            searchInput.value = "";
+            clearBtn.style.display = "none";
+            searchInput.focus();
+            renderDatasets();
+          });
+
+          // -----------------------------------------------------------------
+          // TAB 2: Private GCS Saved Maps UI (`/api/maps`)
+          // -----------------------------------------------------------------
+          const saveCard = document.createElement("div");
+          saveCard.style.cssText =
+            "display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid hsl(var(--border));border-radius:6px;background:hsl(var(--card));flex-shrink:0;";
+
+          const saveTitle = document.createElement("div");
+          saveTitle.textContent = "Save Current Map to GCS";
+          saveTitle.style.cssText = "font-size:12px;font-weight:600;color:hsl(var(--foreground));";
+
+          const saveRow = document.createElement("div");
+          saveRow.style.cssText = "display:flex;gap:6px;align-items:center;";
+
+          const mapNameInput = document.createElement("input");
+          mapNameInput.type = "text";
+          mapNameInput.placeholder = "Map name (e.g. ERCOT 500kV Study)";
+          mapNameInput.style.cssText =
+            "flex:1;min-width:0;padding:6px 10px;border:1px solid hsl(var(--border));border-radius:5px;background:hsl(var(--background));color:hsl(var(--foreground));font-size:12px;outline:none;";
+
+          const saveMapBtn = document.createElement("button");
+          saveMapBtn.type = "button";
+          saveMapBtn.textContent = "Save & Copy Link";
+          saveMapBtn.style.cssText = PRIMARY_BUTTON_STYLE + "white-space:nowrap;padding:6px 10px;";
+
+          saveRow.append(mapNameInput, saveMapBtn);
+
+          const saveStatus = document.createElement("div");
+          saveStatus.style.cssText = "font-size:11px;color:hsl(var(--muted-foreground));display:none;word-break:break-all;";
+
+          saveCard.append(saveTitle, saveRow, saveStatus);
+          savedMapsView.append(saveCard);
+
+          const mapsListHeader = document.createElement("div");
+          mapsListHeader.style.cssText =
+            "display:flex;justify-content:space-between;align-items:center;padding:0 2px;font-size:11px;color:hsl(var(--muted-foreground));flex-shrink:0;";
+          const mapsListCount = document.createElement("span");
+          mapsListCount.textContent = "Private GCS Maps";
+          const refreshMapsBtn = document.createElement("button");
+          refreshMapsBtn.type = "button";
+          refreshMapsBtn.textContent = "↻ Refresh";
+          refreshMapsBtn.style.cssText =
+            "background:none;border:none;color:hsl(var(--primary));cursor:pointer;font-size:11px;font-weight:500;padding:0;";
+          mapsListHeader.append(mapsListCount, refreshMapsBtn);
+          savedMapsView.append(mapsListHeader);
+
+          const mapsList = document.createElement("div");
+          mapsList.style.cssText =
+            "display:flex;flex-direction:column;gap:6px;flex:1 1 auto;min-height:0;overflow-y:auto;padding-right:4px;padding-bottom:24px;";
+          savedMapsView.append(mapsList);
+
+          const loadSavedMapsList = async () => {
+            mapsListCount.textContent = "Loading saved maps from GCS...";
+            try {
+              const res = await fetchHitachiSidecar("/api/maps");
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
+              const data = await res.json();
+              const maps: any[] = Array.isArray(data?.maps) ? data.maps : [];
+              mapsListCount.textContent = `${maps.length} saved map${maps.length === 1 ? "" : "s"} in GCS`;
+              mapsList.replaceChildren();
+
+              if (maps.length === 0) {
+                const empty = document.createElement("div");
+                empty.style.cssText =
+                  "padding:24px 12px;text-align:center;color:hsl(var(--muted-foreground));font-size:11.5px;";
+                empty.textContent = "No maps saved yet. Save your current map above to share a private IAP link.";
+                mapsList.append(empty);
+                return;
+              }
+
+              for (const item of maps) {
+                const card = document.createElement("div");
+                card.style.cssText =
+                  "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border:1px solid hsl(var(--border)/0.8);border-radius:6px;background:hsl(var(--card));";
+
+                const info = document.createElement("div");
+                info.style.cssText = "display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;";
+
+                const mTitle = document.createElement("div");
+                mTitle.textContent = item.name || item.slug;
+                mTitle.style.cssText =
+                  "font-size:12px;font-weight:600;color:hsl(var(--foreground));white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+
+                const dateStr = item.updatedAt
+                  ? new Date(item.updatedAt).toLocaleDateString(undefined, {
+                      month: "short",
+                      day: "numeric",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })
+                  : "";
+                const subParts = [
+                  item.author && item.author !== "unknown" ? item.author : null,
+                  item.layerCount != null ? `${item.layerCount} layers` : null,
+                  dateStr || null,
+                ].filter(Boolean);
+
+                const mSub = document.createElement("div");
+                mSub.textContent = subParts.join(" • ");
+                mSub.style.cssText =
+                  "font-size:10px;color:hsl(var(--muted-foreground));white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+
+                info.append(mTitle, mSub);
+
+                const actions = document.createElement("div");
+                actions.style.cssText = "display:flex;align-items:center;gap:4px;flex-shrink:0;";
+
+                const openBtn = document.createElement("button");
+                openBtn.type = "button";
+                openBtn.textContent = "Open";
+                openBtn.style.cssText =
+                  "padding:3px 8px;font-size:10.5px;font-weight:600;border-radius:4px;cursor:pointer;background:hsl(var(--primary));color:hsl(var(--primary-foreground));border:1px solid hsl(var(--primary));";
+                openBtn.onclick = async () => {
+                  const prev = openBtn.textContent;
+                  openBtn.textContent = "...";
+                  openBtn.disabled = true;
+                  try {
+                    installHitachiCloudSigner();
+                    const projectUrl = resolveProjectJsonFetchUrl(item.slug);
+                    if (typeof api.openProjectFromUrl === "function") {
+                      await api.openProjectFromUrl(projectUrl);
+                    } else {
+                      window.location.href = buildMapShareUrl(item.slug);
+                    }
+                  } catch (err) {
+                    console.error("[Hitachi Plugin] Failed to open map", err);
+                    const detail = err instanceof Error ? err.message : String(err);
+                    alert(`Failed to open saved map "${item.name || item.slug}": ${detail}`);
+                  } finally {
+                    openBtn.textContent = prev;
+                    openBtn.disabled = false;
+                  }
+                };
+
+                const copyBtn = document.createElement("button");
+                copyBtn.type = "button";
+                copyBtn.textContent = "🔗 Link";
+                copyBtn.title = "Copy private share link to clipboard";
+                copyBtn.style.cssText =
+                  "padding:3px 7px;font-size:10.5px;font-weight:500;border-radius:4px;cursor:pointer;background:hsl(var(--secondary));color:hsl(var(--secondary-foreground));border:1px solid hsl(var(--border));";
+                copyBtn.onclick = async () => {
+                  const shareUrl = buildMapShareUrl(item.slug);
+                  try {
+                    await navigator.clipboard.writeText(shareUrl);
+                    copyBtn.textContent = "✓ Copied";
+                    setTimeout(() => {
+                      copyBtn.textContent = "🔗 Link";
+                    }, 1600);
+                  } catch {
+                    prompt("Copy private map link:", shareUrl);
+                  }
+                };
+
+                const delBtn = document.createElement("button");
+                delBtn.type = "button";
+                delBtn.textContent = "✕";
+                delBtn.title = "Delete saved map from GCS";
+                delBtn.style.cssText =
+                  "padding:3px 6px;font-size:10px;border-radius:4px;cursor:pointer;background:transparent;color:hsl(var(--muted-foreground));border:1px solid transparent;";
+                delBtn.onclick = async () => {
+                  if (!confirm(`Delete saved map "${item.name || item.slug}" from GCS?`)) return;
+                  try {
+                    const delRes = await fetchHitachiSidecar(`/api/maps/${encodeURIComponent(item.slug)}`, {
+                      method: "DELETE",
+                    });
+                    if (delRes.ok) {
+                      void loadSavedMapsList();
+                    }
+                  } catch (err) {
+                    console.error("[Hitachi Plugin] Failed to delete map", err);
+                  }
+                };
+
+                actions.append(openBtn, copyBtn, delBtn);
+                card.append(info, actions);
+                mapsList.append(card);
+              }
+            } catch (err) {
+              mapsListCount.textContent = "Could not connect to /api/maps";
+              console.warn("[Hitachi Plugin] Saved maps list error:", err);
+            }
+          };
+
+          saveMapBtn.onclick = async () => {
+            const state = useAppStore.getState();
+            const rawTitle =
+              mapNameInput.value.trim() ||
+              (state.projectName && state.projectName !== "Untitled Project" ? state.projectName : "");
+            if (!rawTitle) {
+              mapNameInput.focus();
+              saveStatus.style.display = "block";
+              saveStatus.style.color = "hsl(var(--destructive))";
+              saveStatus.textContent = "Enter a name for the map first.";
+              return;
+            }
+            const slug = slugifyMapName(rawTitle);
+            if (!slug) {
+              saveStatus.style.display = "block";
+              saveStatus.style.color = "hsl(var(--destructive))";
+              saveStatus.textContent = "Map name must contain letters or numbers.";
+              return;
+            }
+
+            const prevLabel = saveMapBtn.textContent;
+            saveMapBtn.textContent = "Saving...";
+            saveMapBtn.disabled = true;
+            try {
+              const snapshot =
+                typeof api.getProjectSnapshot === "function"
+                  ? api.getProjectSnapshot()
+                  : projectFromStore(state as any);
+              const namedProject = { ...snapshot, name: rawTitle };
+              const jsonBody = serializeProject(namedProject);
+
+              const res = await fetchHitachiSidecar(`/api/maps/${encodeURIComponent(slug)}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: jsonBody,
+              });
+              if (!res.ok) {
+                const errData = await res.json().catch(() => ({}));
+                throw new Error(errData?.detail || `HTTP ${res.status}`);
+              }
+
+              const shareUrl = buildMapShareUrl(slug);
+              let copied = false;
+              try {
+                await navigator.clipboard.writeText(shareUrl);
+                copied = true;
+              } catch {
+                // Clipboard may be blocked outside user gesture in some contexts
+              }
+
+              saveStatus.style.display = "block";
+              saveStatus.style.color = "hsl(var(--primary))";
+              saveStatus.textContent = copied
+                ? `✓ Saved "${rawTitle}" & copied private link to clipboard!`
+                : `✓ Saved! Share link: ${shareUrl}`;
+              mapNameInput.value = "";
+              void loadSavedMapsList();
+            } catch (err) {
+              saveStatus.style.display = "block";
+              saveStatus.style.color = "hsl(var(--destructive))";
+              saveStatus.textContent = `Save failed: ${err instanceof Error ? err.message : String(err)}`;
+            } finally {
+              saveMapBtn.textContent = prevLabel;
+              saveMapBtn.disabled = false;
+            }
+          };
+
+          refreshMapsBtn.onclick = () => {
+            void loadSavedMapsList();
+          };
+
+          const updateActiveTab = (tab: "layers" | "maps") => {
+            activePanelTab = tab;
+            styleTabBtn(layersTabBtn, tab === "layers");
+            styleTabBtn(mapsTabBtn, tab === "maps");
+            layersView.style.display = tab === "layers" ? "flex" : "none";
+            savedMapsView.style.display = tab === "maps" ? "flex" : "none";
+            if (tab === "maps") {
+              const currName = useAppStore.getState().projectName;
+              if (!mapNameInput.value && currName && currName !== "Untitled Project") {
+                mapNameInput.value = currName;
+              }
+              void loadSavedMapsList();
+            }
+          };
+
+          layersTabBtn.onclick = () => updateActiveTab("layers");
+          mapsTabBtn.onclick = () => updateActiveTab("maps");
+
+          updateActiveTab(activePanelTab);
           renderDatasets();
-        });
+          container.append(panel);
 
-        // Quick search clear button listener
-        clearBtn.addEventListener("click", () => {
-          currentSearchQuery = "";
-          searchInput.value = "";
-          clearBtn.style.display = "none";
-          searchInput.focus();
-          renderDatasets();
-        });
+          return () => {
+            container.replaceChildren();
+          };
+        },
+      });
 
-        renderDatasets();
-        panel.append(results);
-        container.append(panel);
-
-        return () => {
-          container.replaceChildren();
-        };
-      },
-    });
-
-    api.openRightPanel?.("hitachi-energy-layers");
+      api.openRightPanel?.("hitachi-energy-layers");
     } else {
       api.openRightPanel?.("hitachi-energy-layers");
     }
@@ -1364,5 +2200,8 @@ export const maplibreHitachiEnergyPlugin: GeoLibrePlugin = {
       unregisterPanel();
       unregisterPanel = null;
     }
+    // Keep `unregisterAssistantTools` and `unregisterLabelSync` active when the user
+    // closes or switches away from the Hitachi right panel (e.g. to open the AI Assistant
+    // or Layer Style dock) so AI tools and PMTiles labels continue working seamlessly!
   },
 };

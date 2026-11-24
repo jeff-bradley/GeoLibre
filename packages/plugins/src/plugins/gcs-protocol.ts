@@ -11,6 +11,61 @@ export const HITACHI_BUCKET = "he-dev-emi-shlmp-01-gis";
 const SIGNED_TTL_MS = 2 * 60 * 60 * 1000;
 
 /**
+ * True only when the browser is running on localhost / loopback (local dev).
+ * Prevents HTTPS Cloud Run deployments from ever probing `http://127.0.0.1:8000`
+ * (which browsers block via Mixed Content / CSP).
+ */
+export function isLocalLoopbackHost(): boolean {
+  if (typeof window === "undefined" || !window.location) return false;
+  const host = window.location.hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
+/**
+ * Returns candidate base URLs for the Hitachi sidecar service (`/api/*`).
+ * - On Cloud Run / HTTPS hosts: strictly same-origin `""` (`/api/...`).
+ * - On localhost dev (e.g. Vite on `:5173`): tries `http://127.0.0.1:8000` then same-origin `""`.
+ */
+export function getHitachiSidecarBases(): string[] {
+  if (!isLocalLoopbackHost()) {
+    return [""];
+  }
+  const port = typeof window !== "undefined" ? window.location.port : "";
+  return port === "8000" || port === "8080"
+    ? ["", "http://127.0.0.1:8000"]
+    : ["http://127.0.0.1:8000", ""];
+}
+
+/**
+ * Fetch helper against the Hitachi sidecar (`/api/sign`, `/api/maps`, etc.) that
+ * automatically routes same-origin in Cloud Run and falls back cleanly on localhost.
+ */
+export async function fetchHitachiSidecar(
+  pathAndQuery: string,
+  init?: RequestInit,
+): Promise<Response> {
+  const normalizedPath = pathAndQuery.startsWith("/") ? pathAndQuery : `/${pathAndQuery}`;
+  let lastError: unknown;
+  for (const base of getHitachiSidecarBases()) {
+    try {
+      const res = await fetch(`${base}${normalizedPath}`, {
+        credentials: base === "" ? "same-origin" : "include",
+        ...init,
+      });
+      // In Vite dev (`:5173`), an unproxied `/api/...` may return Vite's HTML SPA fallback; skip it.
+      const ct = res.headers.get("content-type") || "";
+      if (base === "" && isLocalLoopbackHost() && ct.includes("text/html") && normalizedPath.startsWith("/api/")) {
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(`Failed to reach ${normalizedPath}`);
+}
+
+/**
  * Normalizes a catalog URI (`gcs://...` or `gs://...`) into a standard
  * `s3://he-dev-emi-shlmp-01-gis/<key>` URI so GeoLibre's built-in
  * `resolveReadableUrl`, `unsignedSourceUrl`, and `resolveCloudUrls` pipeline
@@ -70,75 +125,74 @@ export async function resolveGcsSignedUrl(url: string, signal?: AbortSignal): Pr
     // Ignore storage access errors
   }
 
-  const candidateEndpoints = [
-    `http://127.0.0.1:8000/api/sign?path=${encodeURIComponent(blobPath)}`,
-    `/api/sign?path=${encodeURIComponent(blobPath)}`,
-  ];
-
-  for (const endpoint of candidateEndpoints) {
-    try {
-      const res = await fetch(endpoint, { credentials: "include", signal });
-      const contentType = res.headers.get("content-type") || "";
-      if (res.ok && contentType.includes("application/json")) {
-        const data = await res.json();
-        const targetUrl = data?.signedUrl || data?.cdnUrl;
-        if (targetUrl) {
-          try {
-            localStorage.setItem(
-              cacheKey,
-              JSON.stringify({
-                url: targetUrl,
-                expiresAt: Date.now() + SIGNED_TTL_MS,
-              }),
-            );
-          } catch {
-            // Ignore storage quota errors
-          }
-          return targetUrl;
+  try {
+    const res = await fetchHitachiSidecar(`/api/sign?path=${encodeURIComponent(blobPath)}`, {
+      signal,
+    });
+    const contentType = res.headers.get("content-type") || "";
+    if (res.ok && contentType.includes("application/json")) {
+      const data = await res.json();
+      const targetUrl = data?.signedUrl || data?.cdnUrl;
+      if (targetUrl) {
+        try {
+          localStorage.setItem(
+            cacheKey,
+            JSON.stringify({
+              url: targetUrl,
+              expiresAt: Date.now() + SIGNED_TTL_MS,
+            }),
+          );
+        } catch {
+          // Ignore storage quota errors
         }
+        return targetUrl;
       }
-    } catch {
-      // Try next candidate endpoint
     }
+  } catch {
+    // Fall back to direct storage URL below if sidecar is unreachable
   }
 
   return `https://storage.googleapis.com/${HITACHI_BUCKET}/${blobPath}`;
 }
 
-let signerInstalled = false;
+let activeHitachiSigner: S3UrlSigner | null = null;
 
 /**
  * Hooks the Hitachi `/api/sign` backend into GeoLibre's native `S3UrlSigner`
  * (`resolveReadableUrl` / `unsignedSourceUrl` / `resolveCloudUrls`) without
  * replacing user-configured S3 connections for other buckets.
+ *
+ * Re-checks `getS3UrlSigner()` so if React's app-level `s3-signer.ts` mounts
+ * after module import and replaces the signer, we wrap it cleanly.
  */
 export function installHitachiCloudSigner(): void {
-  if (signerInstalled) return;
-  signerInstalled = true;
-
   const baseSigner = getS3UrlSigner();
+  if (activeHitachiSigner && baseSigner === activeHitachiSigner) return;
+
+  const wrappedBase = baseSigner === activeHitachiSigner ? null : baseSigner;
   const hitachiSigner: S3UrlSigner = {
     covers(bucket: string): boolean {
-      return bucket === HITACHI_BUCKET || Boolean(baseSigner?.covers(bucket));
+      return bucket === HITACHI_BUCKET || Boolean(wrappedBase?.covers(bucket));
     },
     async presign(request: S3PresignRequest, signal?: AbortSignal): Promise<S3SignedUrl | null> {
       if (request.bucket === HITACHI_BUCKET && request.key && !request.query) {
         const href = await resolveGcsSignedUrl(request.key, signal);
         return { href, expiresAt: Date.now() + SIGNED_TTL_MS };
       }
-      return baseSigner ? baseSigner.presign(request, signal) : null;
+      return wrappedBase ? wrappedBase.presign(request, signal) : null;
     },
     connections() {
-      return baseSigner ? baseSigner.connections() : [];
+      return wrappedBase ? wrappedBase.connections() : [];
     },
-    fetchText: baseSigner?.fetchText?.bind(baseSigner),
+    fetchText: wrappedBase?.fetchText?.bind(wrappedBase),
     invalidateCredentials(target) {
-      baseSigner?.invalidateCredentials?.(target);
+      wrappedBase?.invalidateCredentials?.(target);
     },
-    defaultLocation: baseSigner?.defaultLocation?.bind(baseSigner),
-    setDefaultLocation: baseSigner?.setDefaultLocation?.bind(baseSigner),
+    defaultLocation: wrappedBase?.defaultLocation?.bind(wrappedBase),
+    setDefaultLocation: wrappedBase?.setDefaultLocation?.bind(wrappedBase),
   };
 
+  activeHitachiSigner = hitachiSigner;
   registerS3UrlSigner(hitachiSigner);
 }
 
@@ -163,7 +217,7 @@ export interface RemoteSqlCatalogEntry {
 
 /**
  * Registers a remote Parquet URI in the shared SQL catalog so the SQL Workspace
- * and AI Assistant (`run_sql`, `list_layers`, system prompt) can query Portolan
+ * and AI Assistant (`run_sql`, `describe_catalog_layer`, system prompt) can query Portolan
  * STAC / Hitachi Energy layers lazily on demand even before any layer is added to the map.
  */
 export function registerHitachiSqlTable(
