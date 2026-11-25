@@ -268,5 +268,9 @@
   "hitachi-energy-layers": {
     "menu": "Add Data → Hitachi Energy Catalog",
     "description": "Hitachi Energy cloud asset catalog for PMTiles and GeoParquet layers."
+  },
+  "hitachi-grid-routing": {
+    "menu": "Plugins → Hitachi Grid Routing",
+    "description": "Voltage-aware transmission line routing between Power Plants, Data Centers, and Substations powered by DuckDB duckrouting."
   }
 }

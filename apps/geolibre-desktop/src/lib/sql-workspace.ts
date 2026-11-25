@@ -819,3 +819,99 @@ export function resultToCsv(columns: string[], rows: Record<string, unknown>[]):
   // RFC 4180 specifies CRLF line endings for the broadest spreadsheet support.
   return lines.join("\r\n");
 }
+
+const duckroutingLoadedByDb = new WeakMap<AsyncDuckDB, Promise<void>>();
+const routingHandlesByDb = new WeakMap<AsyncDuckDB, Map<string, string>>();
+
+/**
+ * Executes a voltage-aware transmission routing SQL query against GeoLibre's
+ * singleton DuckDB-WASM instance (`v1.5.5` + `duckrouting` + `spatial`),
+ * binding GCS Parquet routing tables as lazy non-TEMP views so `duckrouting`
+ * can read them across connections with zero upfront memory.
+ */
+export async function runHitachiRoutingSql(
+  parquetViews: Record<string, string>,
+  sql: string,
+): Promise<Record<string, unknown>[]> {
+  const runAttempt = async (db: AsyncDuckDB): Promise<Record<string, unknown>[]> => {
+    acquireSqlDatabase(db);
+    let connection: AsyncDuckDBConnection | null = null;
+    try {
+      connection = await db.connect();
+      let handleMap = routingHandlesByDb.get(db);
+      if (!handleMap) {
+        handleMap = new Map<string, string>();
+        routingHandlesByDb.set(db, handleMap);
+      }
+
+      const viewEntries = Object.entries(parquetViews);
+      const firstHandle = viewEntries.length > 0 ? `${viewEntries[0]![0]}.parquet` : null;
+
+      for (const [viewName, signedUrl] of viewEntries) {
+        const handle = `${viewName}.parquet`;
+        if (handleMap.get(handle) !== signedUrl) {
+          await db.registerFileURL(handle, signedUrl, DuckDBDataProtocol.HTTP, true);
+          handleMap.set(handle, signedUrl);
+        }
+      }
+
+      await ensureSpatialExtension(db, connection, async () => {
+        const warmupExpr = firstHandle
+          ? `read_parquet(${quoteSqlString(firstHandle)})`
+          : `read_parquet(${quoteSqlString(SAMPLE_DATASET_URL)})`;
+        await connection!.query(`SELECT 1 FROM ${warmupExpr} LIMIT 0`);
+      });
+
+      let routingExtPromise = duckroutingLoadedByDb.get(db);
+      if (!routingExtPromise) {
+        routingExtPromise = (async () => {
+          const loadConn = await db.connect();
+          try {
+            await loadConn.query("INSTALL duckrouting FROM community; LOAD duckrouting;");
+          } finally {
+            await loadConn.close();
+          }
+        })();
+        duckroutingLoadedByDb.set(db, routingExtPromise);
+      }
+      try {
+        await routingExtPromise;
+      } catch (err) {
+        if (duckroutingLoadedByDb.get(db) === routingExtPromise) {
+          duckroutingLoadedByDb.delete(db);
+        }
+        throw err;
+      }
+
+      await connection.query("LOAD duckrouting;");
+      for (const [viewName] of viewEntries) {
+        const handle = `${viewName}.parquet`;
+        await connection.query(
+          `CREATE OR REPLACE VIEW ${quoteIdentifier(viewName)} AS SELECT * FROM read_parquet(${quoteSqlString(handle)})`,
+        );
+      }
+
+      const result = await connection.query(sql);
+      return rowsFromResult(result);
+    } finally {
+      if (connection) {
+        await connection.close();
+      }
+      await releaseSqlDatabase(db);
+    }
+  };
+
+  const db = await getSqlDatabase();
+  try {
+    return await runAttempt(db);
+  } catch (error) {
+    if (isStoiConversionError(error)) {
+      await resetSqlDatabase(db);
+      return await runAttempt(await getSqlDatabase());
+    }
+    if (isOutOfMemoryError(error)) {
+      await resetSqlDatabase(db);
+    }
+    throw error;
+  }
+}

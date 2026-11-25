@@ -144,6 +144,7 @@ import {
   setArcGisPortalAuth,
   setLocalizedErrorTranslator,
   maplibreHitachiEnergyPlugin,
+  maplibreHitachiRoutingPlugin,
 } from "@geolibre/plugins";
 import { getDeploymentPolicy, readDeploymentEnvValue } from "../lib/deployment-env";
 import type { DeploymentPolicy } from "../lib/deployment-policy";
@@ -271,6 +272,7 @@ const BUILT_IN_PLUGINS: GeoLibrePlugin[] = [
   maplibreJaxaEarthPlugin,
   maplibreGeoLensPlugin,
   maplibreHitachiEnergyPlugin,
+  maplibreHitachiRoutingPlugin,
   maplibreStreetViewPlugin,
   maplibreMapillaryPlugin,
   // The DGGS grid plugins (grouped into the Plugins menu's "DGGS" submenu,
@@ -327,6 +329,16 @@ export const DEEP_LINKABLE_PLUGIN_IDS: readonly string[] = BUILT_IN_PLUGINS.map(
 ).filter((id) => !CONSENT_GATED_PLUGIN_IDS.has(id));
 
 manager.markDefaultActive(maplibreHitachiEnergyPlugin.id);
+
+(globalThis as unknown as {
+  __hitachiRunRoutingSql?: (
+    parquetViews: Record<string, string>,
+    sql: string,
+  ) => Promise<Record<string, unknown>[]>;
+}).__hitachiRunRoutingSql = async (parquetViews, sql) => {
+  const { runHitachiRoutingSql } = await import("../lib/sql-workspace");
+  return runHitachiRoutingSql(parquetViews, sql);
+};
 
 // The Timelapse plugin records the map to a video blob but cannot depend on
 // the app's Tauri I/O helpers, so the save step (native dialog under Tauri,

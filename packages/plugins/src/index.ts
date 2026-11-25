@@ -1607,4 +1607,5 @@ export {
 } from "./plugins/flight-simulator-physics";
 // Hitachi Energy GIS asset catalog and layer management plugin
 export { maplibreHitachiEnergyPlugin } from "./plugins/maplibreHitachiEnergyPlugin";
+export { maplibreHitachiRoutingPlugin } from "./plugins/maplibreHitachiRoutingPlugin";
 

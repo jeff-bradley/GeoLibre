@@ -86,24 +86,49 @@ export function parseMaplibreStyleJsonToGeoLibreStyle(styleDoc: any): {
     rawColor: unknown,
     exprKey: "lineColorExpression" | "fillColorExpression" | "circleColorExpression",
   ): string | undefined => {
-    if (typeof rawColor === "string") return rawColor;
-    if (Array.isArray(rawColor) && rawColor[0] === "match" && rawColor.length >= 4) {
-      style[exprKey] = rawColor;
-      const prop = extractMatchProperty(rawColor[1]);
-      if (prop) {
-        style.vectorStyleMode = "categorized";
-        style.vectorStyleProperty = prop;
-        const stops: Array<{ value: string; color: string }> = [];
-        for (let i = 2; i < rawColor.length - 1; i += 2) {
-          stops.push({
-            value: String(rawColor[i]),
-            color: String(rawColor[i + 1]),
-          });
+    if (typeof rawColor === "string") {
+      style.vectorStyleMode = "single";
+      style.vectorStyleProperty = "";
+      style.vectorStyleStops = [];
+      return rawColor;
+    }
+    if (Array.isArray(rawColor) && rawColor.length >= 4) {
+      if (rawColor[0] === "match") {
+        style[exprKey] = rawColor;
+        const prop = extractMatchProperty(rawColor[1]);
+        if (prop) {
+          style.vectorStyleMode = "categorized";
+          style.vectorStyleProperty = prop;
+          const stops: Array<{ value: string; color: string }> = [];
+          for (let i = 2; i < rawColor.length - 1; i += 2) {
+            stops.push({
+              value: String(rawColor[i]),
+              color: String(rawColor[i + 1]),
+            });
+          }
+          style.vectorStyleStops = stops;
         }
-        style.vectorStyleStops = stops;
+        const fallback = rawColor[rawColor.length - 1];
+        return typeof fallback === "string" ? fallback : "#3b82f6";
       }
-      const fallback = rawColor[rawColor.length - 1];
-      return typeof fallback === "string" ? fallback : "#3b82f6";
+      if (rawColor[0] === "step") {
+        style[exprKey] = rawColor;
+        const prop = extractMatchProperty(rawColor[1]);
+        const baseColor = typeof rawColor[2] === "string" ? rawColor[2] : "#7c3aed";
+        if (prop) {
+          style.vectorStyleMode = "graduated";
+          style.vectorStyleProperty = prop;
+          const stops: Array<{ value: number; color: string }> = [{ value: 0, color: baseColor }];
+          for (let i = 3; i < rawColor.length - 1; i += 2) {
+            const numVal = Number(rawColor[i]);
+            if (Number.isFinite(numVal)) {
+              stops.push({ value: numVal, color: String(rawColor[i + 1]) });
+            }
+          }
+          style.vectorStyleStops = stops;
+        }
+        return baseColor;
+      }
     }
     return undefined;
   };
@@ -111,7 +136,12 @@ export function parseMaplibreStyleJsonToGeoLibreStyle(styleDoc: any): {
   if (mlLayer.type === "line") {
     customLayerType = "line";
     const baseColor = parseColorValue(paint["line-color"], "lineColorExpression") ?? "#3b82f6";
-    const width = typeof paint["line-width"] === "number" ? paint["line-width"] : 2;
+    const rawWidth = paint["line-width"];
+    const width = typeof rawWidth === "number" ? rawWidth : 2;
+    if (Array.isArray(rawWidth)) {
+      style.lineWidthExpression = rawWidth;
+      style.__hitachiBaseLineWidth = width;
+    }
     style.strokeColor = baseColor;
     style.lineColor = baseColor;
     style.strokeWidth = width;
@@ -122,10 +152,20 @@ export function parseMaplibreStyleJsonToGeoLibreStyle(styleDoc: any): {
     }
   } else if (mlLayer.type === "circle") {
     customLayerType = "point";
-    const baseColor = parseColorValue(paint["circle-color"], "circleColorExpression") ?? "#eab308";
+    const baseColor = parseColorValue(paint["circle-color"], "circleColorExpression") ?? "#7c3aed";
     const strokeColor = typeof paint["circle-stroke-color"] === "string" ? paint["circle-stroke-color"] : "#ffffff";
-    const strokeWidth = typeof paint["circle-stroke-width"] === "number" ? paint["circle-stroke-width"] : 1;
-    const radius = typeof paint["circle-radius"] === "number" ? paint["circle-radius"] : 4;
+    const rawStrokeWidth = paint["circle-stroke-width"];
+    const strokeWidth = typeof rawStrokeWidth === "number" ? rawStrokeWidth : 1;
+    if (Array.isArray(rawStrokeWidth)) {
+      style.circleStrokeWidthExpression = rawStrokeWidth;
+      style.__hitachiBaseStrokeWidth = strokeWidth;
+    }
+    const rawRadius = paint["circle-radius"];
+    const radius = typeof rawRadius === "number" ? rawRadius : 3.5;
+    if (Array.isArray(rawRadius)) {
+      style.circleRadiusExpression = rawRadius;
+      style.__hitachiBaseRadius = radius;
+    }
     style.fillColor = baseColor;
     style.circleColor = baseColor;
     style.fillOpacity = typeof paint["circle-opacity"] === "number" ? paint["circle-opacity"] : 1;
@@ -196,9 +236,27 @@ async function convertIndexEntryToDataset(entry: any, baseCatalogUri: string): P
   const fields = columns.map((c) => c.name).filter((n) => n !== "geom");
   const sourceLayers: string[] = Array.isArray(entry.sourceLayers) ? entry.sourceLayers : [collectionId];
 
-  const parsed = entry.style
-    ? parseMaplibreStyleJsonToGeoLibreStyle(entry.style)
-    : { style: { minZoom: 0, maxZoom: 24 }, customLayerType: undefined };
+  const rawStyleVariants: Array<{ id: string; title: string; style: any }> = Array.isArray(entry.styles) && entry.styles.length > 0
+    ? entry.styles
+    : entry.style
+      ? [{ id: "default", title: entry.style?.name || "Default", style: entry.style }]
+      : [];
+
+  const parsedVariants = rawStyleVariants.map((v) => {
+    const p = v.style ? parseMaplibreStyleJsonToGeoLibreStyle(v.style) : { style: { minZoom: 0, maxZoom: 24 }, customLayerType: undefined };
+    return {
+      id: String(v.id || "default"),
+      title: String(v.title || v.style?.name || "Default"),
+      style: p.style,
+      customLayerType: p.customLayerType,
+    };
+  });
+
+  const parsed = parsedVariants[0]
+    ? { style: parsedVariants[0].style, customLayerType: parsedVariants[0].customLayerType }
+    : entry.style
+      ? parseMaplibreStyleJsonToGeoLibreStyle(entry.style)
+      : { style: { minZoom: 0, maxZoom: 24 }, customLayerType: undefined };
   const parsedStyle = parsed.style;
   const customLayerType = parsed.customLayerType;
 
@@ -289,6 +347,8 @@ async function convertIndexEntryToDataset(entry: any, baseCatalogUri: string): P
     attribution: entry.attribution || "Hitachi Energy",
     contact: entry.contact,
     processingNotes: entry.processingNotes,
+    activeStyleId: parsedVariants[0]?.id || "default",
+    styles: parsedVariants,
     formats,
   };
 }
@@ -716,6 +776,9 @@ function buildHitachiVectorControlStyle(format: any): Record<string, unknown> {
   if (s.fillColorExpression !== undefined) result.fillColorExpression = s.fillColorExpression;
   if (s.lineColorExpression !== undefined) result.lineColorExpression = s.lineColorExpression;
   if (s.circleColorExpression !== undefined) result.circleColorExpression = s.circleColorExpression;
+  if (s.circleRadiusExpression !== undefined) result.circleRadiusExpression = s.circleRadiusExpression;
+  if (s.circleStrokeWidthExpression !== undefined) result.circleStrokeWidthExpression = s.circleStrokeWidthExpression;
+  if (s.lineWidthExpression !== undefined) result.lineWidthExpression = s.lineWidthExpression;
 
   return result;
 }
@@ -746,8 +809,27 @@ function buildHitachiStoreLayerStyle(existingStyle: any, format: any): any {
   const strokeOpacity = s.strokeOpacity ?? s.lineOpacity ?? existingStyle?.strokeOpacity;
   const circleRadius = s.circleRadius ?? existingStyle?.circleRadius;
 
+  const cleanedExisting = { ...existingStyle };
+  if (s.vectorStyleMode === "single" || (!s.circleColorExpression && !s.lineColorExpression && !s.fillColorExpression)) {
+    delete cleanedExisting.circleColorExpression;
+    delete cleanedExisting.lineColorExpression;
+    delete cleanedExisting.fillColorExpression;
+  }
+  if (!s.circleRadiusExpression) {
+    delete cleanedExisting.circleRadiusExpression;
+    delete cleanedExisting.__hitachiBaseRadius;
+  }
+  if (!s.circleStrokeWidthExpression) {
+    delete cleanedExisting.circleStrokeWidthExpression;
+    delete cleanedExisting.__hitachiBaseStrokeWidth;
+  }
+  if (!s.lineWidthExpression) {
+    delete cleanedExisting.lineWidthExpression;
+    delete cleanedExisting.__hitachiBaseLineWidth;
+  }
+
   return {
-    ...existingStyle,
+    ...cleanedExisting,
     ...s,
     ...(fillColor !== undefined ? { fillColor, circleColor: s.circleColor ?? fillColor } : {}),
     ...(fillOpacity !== undefined ? { fillOpacity, circleOpacity: s.circleOpacity ?? fillOpacity } : {}),
@@ -930,7 +1012,9 @@ function applyHitachiLayerStyling(
             } else if (style.strokeColor) {
               map.setPaintProperty(ml.id, "line-color", style.strokeColor);
             }
-            if (style.lineWidth !== undefined) {
+            if (style.lineWidthExpression) {
+              map.setPaintProperty(ml.id, "line-width", style.lineWidthExpression);
+            } else if (style.lineWidth !== undefined) {
               map.setPaintProperty(ml.id, "line-width", style.lineWidth);
             } else if (style.strokeWidth !== undefined) {
               map.setPaintProperty(ml.id, "line-width", style.strokeWidth);
@@ -941,28 +1025,36 @@ function applyHitachiLayerStyling(
               (style.fillOpacity !== undefined ? style.fillOpacity : 1) *
               (targetOpacity !== undefined ? targetOpacity : 1);
             map.setPaintProperty(ml.id, "fill-opacity", effectiveFillOpacity);
-            if (style.fillColor) {
+            if (style.fillColorExpression) {
+              map.setPaintProperty(ml.id, "fill-color", style.fillColorExpression);
+            } else if (style.fillColor) {
               map.setPaintProperty(ml.id, "fill-color", style.fillColor);
             }
             if (style.strokeColor) {
               map.setPaintProperty(ml.id, "fill-outline-color", style.strokeColor);
             }
-          // Point / Circle paint styling (substations, weather stations)
+          // Point / Circle paint styling (substations, plants, data centers, weather stations)
           } else if (ml.type === "circle") {
             const effectiveCircleOpacity =
               (style.circleOpacity !== undefined ? style.circleOpacity : (style.fillOpacity !== undefined ? style.fillOpacity : 1)) *
               (targetOpacity !== undefined ? targetOpacity : 1);
             map.setPaintProperty(ml.id, "circle-opacity", effectiveCircleOpacity);
-            if (style.circleColor || style.fillColor) {
+            if (style.circleColorExpression) {
+              map.setPaintProperty(ml.id, "circle-color", style.circleColorExpression);
+            } else if (style.circleColor || style.fillColor) {
               map.setPaintProperty(ml.id, "circle-color", style.circleColor ?? style.fillColor);
             }
-            if (style.circleRadius !== undefined) {
+            if (style.circleRadiusExpression) {
+              map.setPaintProperty(ml.id, "circle-radius", style.circleRadiusExpression);
+            } else if (style.circleRadius !== undefined) {
               map.setPaintProperty(ml.id, "circle-radius", style.circleRadius);
             }
             if (style.circleStrokeColor || style.strokeColor) {
               map.setPaintProperty(ml.id, "circle-stroke-color", style.circleStrokeColor ?? style.strokeColor);
             }
-            if (style.circleStrokeWidth !== undefined || style.strokeWidth !== undefined) {
+            if (style.circleStrokeWidthExpression) {
+              map.setPaintProperty(ml.id, "circle-stroke-width", style.circleStrokeWidthExpression);
+            } else if (style.circleStrokeWidth !== undefined || style.strokeWidth !== undefined) {
               map.setPaintProperty(ml.id, "circle-stroke-width", style.circleStrokeWidth ?? style.strokeWidth);
             }
           // Raster paint styling (Cloud-Optimized GeoTIFF, imagery)
@@ -1261,11 +1353,89 @@ const HITACHI_LABEL_PREFIX = "hitachi-pmtiles-label-";
  */
 function installPMTilesLabelSync(api: GeoLibreAppAPI): () => void {
   const renderedSignature = new Map<string, string>();
+  let attachedMap: any = null;
+
+  const setPaintIfChanged = (map: any, layerId: string, prop: string, value: unknown) => {
+    try {
+      const current = map.getPaintProperty?.(layerId, prop);
+      if (JSON.stringify(current) !== JSON.stringify(value)) {
+        map.setPaintProperty?.(layerId, prop, value);
+      }
+    } catch {
+      // Ignore transient style layer updates while tiles initialize
+    }
+  };
 
   const sync = () => {
-    const map = api.getMap?.();
+    const map = api.getMap?.() as any;
     const styleLayers: any[] | undefined = map?.getStyle?.()?.layers;
     if (!map || typeof map.getLayer !== "function" || !Array.isArray(styleLayers)) return;
+
+    if (attachedMap !== map) {
+      attachedMap?.off?.("styledata", scheduleSync);
+      attachedMap = map;
+      attachedMap?.on?.("styledata", scheduleSync);
+    }
+
+    // 1. Re-apply Portolan zoom/property paint expressions after GeoLibre's `layer-sync.ts`
+    //    resets `circle-radius`, `circle-stroke-width`, or `line-width` to flat numbers.
+    //    Yields immediately if the user manually edits `circleRadius` or `strokeWidth` in Style Panel.
+    for (const layer of useAppStore.getState().layers) {
+      const s = layer.style as any;
+      if (!s) continue;
+      const hasExpr =
+        Array.isArray(s.circleRadiusExpression) ||
+        Array.isArray(s.circleStrokeWidthExpression) ||
+        Array.isArray(s.lineWidthExpression) ||
+        Array.isArray(s.circleColorExpression) ||
+        Array.isArray(s.lineColorExpression);
+      if (!hasExpr) continue;
+
+      const candidateIds = new Set<string>([
+        ...((layer.metadata?.nativeLayerIds as string[] | undefined) ?? []),
+        `layer-${layer.id}-circle`,
+        `layer-${layer.id}-line`,
+        `geolibre-lyr-${layer.id}`,
+        `geolibre-lyr-${layer.id}-point`,
+        `geolibre-lyr-${layer.id}-line`,
+      ]);
+      const srcId =
+        typeof layer.metadata?.sourceId === "string" ? layer.metadata.sourceId : undefined;
+
+      for (const ml of styleLayers) {
+        const matches =
+          candidateIds.has(ml.id) || (srcId && typeof ml.source === "string" && ml.source === srcId);
+        if (!matches) continue;
+
+        if (ml.type === "circle") {
+          if (
+            Array.isArray(s.circleColorExpression) &&
+            (s.vectorStyleMode === "categorized" || s.vectorStyleMode === "graduated")
+          ) {
+            setPaintIfChanged(map, ml.id, "circle-color", s.circleColorExpression);
+          }
+          if (
+            Array.isArray(s.circleRadiusExpression) &&
+            (s.__hitachiBaseRadius === undefined || s.circleRadius === s.__hitachiBaseRadius)
+          ) {
+            setPaintIfChanged(map, ml.id, "circle-radius", s.circleRadiusExpression);
+          }
+          if (
+            Array.isArray(s.circleStrokeWidthExpression) &&
+            (s.__hitachiBaseStrokeWidth === undefined || s.strokeWidth === s.__hitachiBaseStrokeWidth)
+          ) {
+            setPaintIfChanged(map, ml.id, "circle-stroke-width", s.circleStrokeWidthExpression);
+          }
+        } else if (ml.type === "line") {
+          if (
+            Array.isArray(s.lineWidthExpression) &&
+            (s.__hitachiBaseLineWidth === undefined || s.strokeWidth === s.__hitachiBaseLineWidth)
+          ) {
+            setPaintIfChanged(map, ml.id, "line-width", s.lineWidthExpression);
+          }
+        }
+      }
+    }
 
     const basemapFont =
       styleLayers.find((l) => l?.type === "symbol" && Array.isArray(l.layout?.["text-font"]))
@@ -1333,12 +1503,20 @@ function installPMTilesLabelSync(api: GeoLibreAppAPI): () => void {
   };
 
   let queued = false;
+  let rafId: number | null = null;
   const scheduleSync = () => {
     if (queued) return;
     queued = true;
     queueMicrotask(() => {
       queued = false;
       sync();
+      if (typeof requestAnimationFrame === "function") {
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          sync();
+        });
+      }
     });
   };
 
@@ -1346,6 +1524,11 @@ function installPMTilesLabelSync(api: GeoLibreAppAPI): () => void {
   scheduleSync();
   return () => {
     unsub();
+    if (rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafId);
+    }
+    attachedMap?.off?.("styledata", scheduleSync);
+    attachedMap = null;
     const map = api.getMap?.();
     for (const id of renderedSignature.keys()) {
       if (map?.getLayer?.(id)) map.removeLayer(id);
@@ -1357,6 +1540,174 @@ function installPMTilesLabelSync(api: GeoLibreAppAPI): () => void {
 let unregisterPanel: (() => void) | null = null;
 let unregisterAssistantTools: (() => void) | null = null;
 let unregisterLabelSync: (() => void) | null = null;
+
+/**
+ * Reusable Hitachi Energy generic symbology & ramp presets seeded into GeoLibre's
+ * app-level Style Manager (`styleLibrary`) so any SQL/GeoJSON/Vector-Tile layer can
+ * apply clean grid cartography in one click.
+ */
+export function seedHitachiStyleLibraryPresets(): void {
+  try {
+    const store = useAppStore.getState();
+    if (typeof store.saveStyleLibraryEntry !== "function") return;
+    const now = "2026-11-25T00:00:00.000Z";
+    const presets: Array<Parameters<typeof store.saveStyleLibraryEntry>[0]> = [
+      {
+        id: "hitachi-preset-substation-dots",
+        name: "Hitachi — Substation Points (Violet)",
+        kind: "symbol",
+        tags: ["hitachi", "point", "grid", "substation"],
+        style: {
+          fillColor: "#6d28d9",
+          fillOpacity: 0.9,
+          circleRadius: 3.5,
+          strokeColor: "#ffffff",
+          strokeWidth: 1,
+          markerEnabled: false,
+        },
+        updatedAt: now,
+      },
+      {
+        id: "hitachi-preset-plant-dots",
+        name: "Hitachi — Power Plant Points (Teal)",
+        kind: "symbol",
+        tags: ["hitachi", "point", "generation", "plant"],
+        style: {
+          fillColor: "#0d9488",
+          fillOpacity: 0.92,
+          circleRadius: 4.5,
+          strokeColor: "#ffffff",
+          strokeWidth: 1.2,
+          markerEnabled: false,
+        },
+        updatedAt: now,
+      },
+      {
+        id: "hitachi-preset-datacenter-dots",
+        name: "Hitachi — Data Center Dots (Crimson)",
+        kind: "symbol",
+        tags: ["hitachi", "point", "datacenter"],
+        style: {
+          fillColor: "#dc2626",
+          fillOpacity: 0.92,
+          circleRadius: 5,
+          strokeColor: "#ffffff",
+          strokeWidth: 1.2,
+          markerEnabled: false,
+        },
+        updatedAt: now,
+      },
+      {
+        id: "hitachi-preset-datacenter-diamond",
+        name: "Hitachi — Facility Diamond Marker",
+        kind: "symbol",
+        tags: ["hitachi", "point", "datacenter", "marker"],
+        style: {
+          markerEnabled: true,
+          markerShape: "diamond",
+          markerColor: "#dc2626",
+          markerSize: 16,
+          fillColor: "#dc2626",
+          circleRadius: 5,
+        },
+        updatedAt: now,
+      },
+      {
+        id: "hitachi-preset-corridor-emerald",
+        name: "Hitachi — Primary Grid Corridor (Emerald)",
+        kind: "symbol",
+        tags: ["hitachi", "line", "transmission", "routing"],
+        style: {
+          strokeColor: "#059669",
+          strokeWidth: 4.5,
+          strokeWidthUnit: "pixels",
+          strokeOpacity: 0.95,
+          strokeDash: [],
+        },
+        updatedAt: now,
+      },
+      {
+        id: "hitachi-preset-345kv-orange",
+        name: "Hitachi — 345 kV Transmission Line",
+        kind: "symbol",
+        tags: ["hitachi", "line", "transmission"],
+        style: {
+          strokeColor: "#ea580c",
+          strokeWidth: 2.6,
+          strokeWidthUnit: "pixels",
+          strokeOpacity: 0.95,
+          strokeDash: [],
+        },
+        updatedAt: now,
+      },
+      {
+        id: "hitachi-preset-iso-zone-polygon",
+        name: "Hitachi — ISO / Service Territory Zone",
+        kind: "symbol",
+        tags: ["hitachi", "polygon", "boundary", "iso"],
+        style: {
+          fillColor: "#6366f1",
+          fillOpacity: 0.14,
+          strokeColor: "#4f46e5",
+          strokeWidth: 1.8,
+          fillPattern: "none",
+        },
+        updatedAt: now,
+      },
+      {
+        id: "hitachi-preset-ramp-lmp-inferno",
+        name: "Hitachi — Thermal / LMP (Inferno, 5 quantiles)",
+        kind: "ramp",
+        tags: ["hitachi", "ramp", "lmp"],
+        style: {
+          vectorStyleColorRamp: "inferno",
+          vectorStyleClassCount: 5,
+          vectorStyleClassificationScheme: "quantile",
+        },
+        updatedAt: now,
+      },
+    ];
+
+    for (const preset of presets) {
+      store.saveStyleLibraryEntry(preset, "app");
+    }
+  } catch (err) {
+    console.warn("[Hitachi Energy] Failed to seed Style Manager presets:", err);
+  }
+}
+
+/**
+ * Switches a catalog dataset's active Portolan style variant (`dataset.styles`)
+ * and immediately restyles any already-loaded map layers for that dataset.
+ */
+export function selectCatalogDatasetStyle(
+  api: GeoLibreAppAPI | null | undefined,
+  dataset: any,
+  styleId: string,
+): boolean {
+  const variants: Array<{ id: string; title: string; style: Record<string, any> }> = Array.isArray(dataset?.styles)
+    ? dataset.styles
+    : [];
+  const chosen = variants.find((v) => v.id === styleId);
+  if (!chosen) return false;
+
+  dataset.activeStyleId = chosen.id;
+  for (const fmt of dataset.formats || []) {
+    if (fmt.layer) {
+      fmt.layer.style = { ...chosen.style };
+      if (fmt.layer.metadata?.vectorState) {
+        fmt.layer.metadata.vectorState.style = { ...chosen.style };
+      }
+    }
+    if (api) {
+      const rawUrl = fmt.layer?.url || fmt.layer?.source?.url;
+      if (rawUrl) {
+        applyHitachiLayerStyling(api, dataset, fmt, toHitachiCloudUri(rawUrl));
+      }
+    }
+  }
+  return true;
+}
 
 /**
  * Hitachi Energy Layer Management Plugin definition.
@@ -1371,6 +1722,7 @@ export const maplibreHitachiEnergyPlugin: GeoLibrePlugin = {
     // Hook our /api/sign backend into GeoLibre's native Cloud Storage URL signer
     // and ensure the Portolan STAC catalog + AI tools are registered
     installHitachiCloudSigner();
+    seedHitachiStyleLibraryPresets();
     if (typeof window !== "undefined") {
       void ensurePortolanCatalogLoaded();
     }
@@ -1876,6 +2228,40 @@ export const maplibreHitachiEnergyPlugin: GeoLibrePlugin = {
                     }
                     if (pillTexts.length > 0) {
                       metaCol.append(metaTags);
+                    }
+
+                    if (Array.isArray(dataset.styles) && dataset.styles.length > 1) {
+                      const styleRow = document.createElement("div");
+                      styleRow.style.cssText =
+                        "display:flex;align-items:center;gap:6px;margin-top:3px;";
+
+                      const styleLbl = document.createElement("span");
+                      styleLbl.textContent = "Style:";
+                      styleLbl.style.cssText =
+                        "font-size:10.5px;font-weight:600;color:hsl(var(--muted-foreground));flex-shrink:0;";
+
+                      const styleSelect = document.createElement("select");
+                      styleSelect.style.cssText =
+                        "flex:1;min-width:0;padding:3px 6px;border-radius:4px;border:1px solid hsl(var(--border));background:hsl(var(--background));color:hsl(var(--foreground));font-size:11px;cursor:pointer;";
+
+                      for (const v of dataset.styles) {
+                        const opt = document.createElement("option");
+                        opt.value = v.id;
+                        opt.textContent = v.title;
+                        if (v.id === (dataset.activeStyleId || "default")) {
+                          opt.selected = true;
+                        }
+                        styleSelect.append(opt);
+                      }
+
+                      styleSelect.addEventListener("click", (ev) => ev.stopPropagation());
+                      styleSelect.addEventListener("change", (ev) => {
+                        ev.stopPropagation();
+                        selectCatalogDatasetStyle(api, dataset, styleSelect.value);
+                      });
+
+                      styleRow.append(styleLbl, styleSelect);
+                      metaCol.append(styleRow);
                     }
 
                     drawer.append(metaCol);
