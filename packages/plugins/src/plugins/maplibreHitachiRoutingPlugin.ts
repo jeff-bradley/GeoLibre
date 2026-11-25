@@ -630,15 +630,67 @@ export function publishReachablePlantsToMap(
   const store = useAppStore.getState();
   if (result.plantFeatures.features.length === 0) return null;
 
+  const shortDc = result.datacenterName.slice(0, 28);
+  const createdIds: string[] = [];
+
+  // 1. Subtle Dashed Spider Lines (DC Hub -> Each Reachable Plant, toggleable independently)
+  const spiderFeatures = {
+    type: "FeatureCollection" as const,
+    features: result.plants.map((p) => ({
+      type: "Feature" as const,
+      properties: {
+        rank: p.rank,
+        datacenter_name: result.datacenterName,
+        plant_id: p.plantId,
+        plant_name: p.plantName,
+        operating_mw: p.operatingMw,
+        crow_flies_miles: p.crowFliesMiles,
+        grid_score: p.gridWeightedCost,
+      },
+      geometry: {
+        type: "LineString" as const,
+        coordinates: [
+          [result.dcLon, result.dcLat],
+          [p.lon, p.lat],
+        ],
+      },
+    })),
+  };
+  const spiderId = store.addGeoJsonLayer(
+    `Spider Lines: ${shortDc}`,
+    spiderFeatures,
+    undefined,
+    null,
+    {
+      metadata: {
+        sourceKind: HITACHI_ROUTING_SOURCE_KIND,
+        routingLayerRole: "spider",
+      },
+    },
+  );
+  store.setLayerStyle(spiderId, {
+    strokeColor: "#0891b2",
+    strokeWidth: 1.75,
+    strokeOpacity: 0.5,
+    strokeDash: [3, 3],
+  });
+  createdIds.push(spiderId);
+
+  // 2. Reachable Power Plant Markers
   const layerId = store.addGeoJsonLayer(
-    `Reachable Plants: ${result.datacenterName.slice(0, 28)}`,
+    `Reachable Plants: ${shortDc}`,
     result.plantFeatures,
     undefined,
     null,
-    { metadata: { sourceKind: HITACHI_ROUTING_SOURCE_KIND } },
+    {
+      metadata: {
+        sourceKind: HITACHI_ROUTING_SOURCE_KIND,
+        routingLayerRole: "reachable-plants",
+      },
+    },
   );
   store.setLayerStyle(layerId, {
-    fillColor: "#0077ff",
+    fillColor: "#f97316",
     strokeColor: "#ffffff",
     strokeWidth: 2,
     circleRadius: 7,
@@ -654,8 +706,65 @@ export function publishReachablePlantsToMap(
       offsetY: 0.7,
     },
   });
+  createdIds.push(layerId);
+
+  // 3. Highlighted Target Data Center Hub Pin (drawn on top, label always visible)
+  const dcHubFeatures = {
+    type: "FeatureCollection" as const,
+    features: [
+      {
+        type: "Feature" as const,
+        properties: {
+          role: "DATACENTER",
+          datacenter_id: result.datacenterId,
+          datacenter_name: result.datacenterName,
+          grid_entry_substation: result.dcSubName,
+          link_method: result.dcLinkMethod,
+          tie_miles: result.dcTieMiles,
+          reachable_plants: result.plants.length,
+          label: `DC: ${result.datacenterName}`,
+        },
+        geometry: {
+          type: "Point" as const,
+          coordinates: [result.dcLon, result.dcLat],
+        },
+      },
+    ],
+  };
+  const dcHubId = store.addGeoJsonLayer(
+    `Target DC: ${shortDc}`,
+    dcHubFeatures,
+    undefined,
+    null,
+    {
+      metadata: {
+        sourceKind: HITACHI_ROUTING_SOURCE_KIND,
+        routingLayerRole: "target-dc",
+      },
+    },
+  );
+  store.setLayerStyle(dcHubId, {
+    fillColor: "#06b6d4",
+    strokeColor: "#0f172a",
+    strokeWidth: 3.5,
+    circleRadius: 11,
+    labels: {
+      ...DEFAULT_LAYER_STYLE.labels,
+      enabled: true,
+      field: "label",
+      allowOverlap: true,
+      color: "#ffffff",
+      haloColor: "#0f172a",
+      haloWidth: 2.5,
+      size: 13,
+      anchor: "bottom",
+      offsetY: -0.9,
+    },
+  });
+  createdIds.push(dcHubId);
+
   if (typeof store.addLayerGroup === "function") {
-    store.addLayerGroup(`Reachable Plants: ${result.datacenterName.slice(0, 28)}`, [layerId]);
+    store.addLayerGroup(`Reachable Plants: ${shortDc}`, createdIds);
   }
 
   const map = api.getMap?.() as any;

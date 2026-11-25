@@ -39,6 +39,7 @@ import {
   applyRouteRankFilter,
   getActiveRouteFilterRank,
   maplibreHitachiRoutingPlugin,
+  publishReachablePlantsToMap,
   publishRoutingLayersToMap,
 } from "../packages/plugins/src/plugins/maplibreHitachiRoutingPlugin";
 import {
@@ -718,5 +719,16 @@ describe("maplibreHitachiRoutingPlugin", () => {
     assert.equal(reachable.plants.length, 1);
     assert.equal(reachable.plants[0]!.plantName, "Briscoe County Wind");
     assert.equal(reachable.plantFeatures.features.length, 1);
+
+    const app = createMockApp();
+    const plantLayerId = publishReachablePlantsToMap(app, reachable, true);
+    assert.ok(plantLayerId);
+    const state = useAppStore.getState();
+    assert.equal(state.layers.length, 3);
+    assert.ok(state.layers.some((l) => l.metadata?.routingLayerRole === "spider"));
+    assert.ok(state.layers.some((l) => l.metadata?.routingLayerRole === "reachable-plants"));
+    assert.ok(state.layers.some((l) => l.metadata?.routingLayerRole === "target-dc"));
+    assert.equal(state.layerGroups.length, 1);
+    assert.ok(state.layers.every((l) => l.groupId === state.layerGroups[0]!.id));
   });
 });
