@@ -138,10 +138,12 @@ function sanitizeTableName(layerName: string, layerId: string): string {
  * a numeric suffix on collision. Shared by registration and the UI preview so
  * the names cannot drift.
  */
-export function assignTableNames(
-  layers: GeoLibreLayer[],
-): Array<{ layer: GeoLibreLayer; tableName: string }> {
-  const assigned: Array<{ layer: GeoLibreLayer; tableName: string }> = [];
+export function assignTableNames<
+  L extends Pick<GeoLibreLayer, "id" | "name" | "geojson"> & {
+    metadata?: Record<string, unknown>;
+  },
+>(layers: readonly L[]): Array<{ layer: L; tableName: string }> {
+  const assigned: Array<{ layer: L; tableName: string }> = [];
   const usedNames = new Set<string>();
   for (const layer of layers) {
     if (!layer.geojson && !layer.metadata?.parquetUrl) continue;
@@ -163,7 +165,7 @@ export function assignTableNames(
       if (usedNames.has(baseName)) continue;
       usedNames.add(baseName);
       assigned.push({
-        layer: { id: baseName, name, metadata: { parquetUrl: url } } as unknown as GeoLibreLayer,
+        layer: { id: baseName, name, metadata: { parquetUrl: url } } as unknown as L,
         tableName: baseName,
       });
     }

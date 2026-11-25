@@ -29,13 +29,18 @@ m.save_project("counties.geolibre.json")   # a project the app opens
 m.to_html("counties.html", title="Counties")  # a page anyone opens
 ```
 
-`save_project()` and `to_project()` **strip credentials by default**. Pass
-`keep_credentials=True` only for a trusted local file you are not sharing.
+`save_project()`, `to_project()`, and `to_html()` **strip credentials by default**
+(including map style/terrain URL parameters) and drop inline GeoJSON from layers
+marked `capabilities.export: false`. Pass `keep_credentials=True` to
+`save_project()` or `to_project()` only for a trusted local file you are not
+sharing.
 
 ## Adding data
 
 ```python
 m.add_geojson(data, name="GeoJSON", **style)          # URL, path, or a dict
+m.add_sql_query_layer(data, sql, name="SQL query", **style)  # result snapshot; SQL runs on app Refresh
+m.add_zarr(url, variable, icechunk_branch="main", selector={"time": 0})  # public HTTP(S) Icechunk; omit branch for plain Zarr
 m.add_gdf(gdf, name="GeoDataFrame", column=None)      # GeoPandas
 m.add_data(data, column=None, name="Data")            # dispatches on the format
 m.add_vector(data, name="Vector", render_mode="geojson", data_format=None)

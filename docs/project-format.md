@@ -58,6 +58,12 @@ file contents do not change.
 | `interaction`     | object  | Optional startup Identify target and control visibility (see below); omitted by default                      |
 | `metadata`        | object  | Free-form project metadata                                                                                   |
 
+Native offline basemaps can use `geolibre://offline-basemap/pkg-<id>/<flavor>`
+instead of a remote style URL. The native package catalog restores these
+addresses before rendering the project. They identify a package on this device;
+exporting a project does not bundle the archive or make that identity portable.
+See [Native offline basemap packages](native-offline-packages.md).
+
 The map's 3D look is part of the project. `mapView.pitch` and `mapView.bearing`
 hold the camera tilt and rotation, and `preferences.map` holds the terrain:
 `terrainEnabled` (3D terrain on or off), `terrainExaggeration` (vertical
@@ -70,6 +76,12 @@ again. `terrainFillOutside` says whether that DEM is surrounded by the global
 terrain instead of a flat 0 m plain; omitted, it is on for a URL DEM and off for
 a local file. `terrainIonAssetId`
 picks a Cesium Ion terrain asset for the globe.
+
+GeoEditor form settings are stored in optional `preferences.map.geoEditor`.
+`showAfterDraw` controls automatic opening of feature properties, and `fields`
+lists each property's `name`, optional `label`, input `type` (`string`, `number`,
+`boolean`, `color`, `date`, or `textarea`), and `geometry` (`all`, `polygon`,
+`line`, or `point`). Missing settings retain the default polygon height form.
 
 ## Plugin state
 
@@ -165,6 +177,31 @@ carries no `printLayout` key.
   whose layer is missing from the project opens cleared rather than blank.
 - Atlas: `atlasEnabled` plus the coverage layer, extent mode, sorting, filter
   and filename pattern for the map series.
+- Overview map: `showInset`, `insetBasemap` (`positron`, `liberty`, `bright`,
+  `dark`, `fiord` or `osm`), `insetZoomOffset` (zoom levels out from the main
+  frame's extent, `-12` to `0`), `insetExtentColor`, and `insetBox` (see
+  below; `null` keeps the automatic lower-left corner).
+- Coordinate grid: `showGrid`, `gridType` (`dms`, `decimal`, `utm` or `mgrs`),
+  `gridInterval` (degrees, or meters for UTM/MGRS; `0` is automatic),
+  `gridFontSize` (points) and `gridLines`.
+- Arrangement: `mapFrameBox` and `insetBox` place the map frames as
+  `{ "x", "y", "w", "h" }` fractions of the page width and height;
+  `elementOffsets` moves the `title`, `legend`, `scaleBar`, `northArrow` and
+  `footer` from their automatic positions as `{ "dx", "dy", "scale" }` (page
+  fractions plus a uniform scale). A missing or `null` value keeps the
+  automatic layout, so a project saved before these fields opens unchanged.
+
+```json
+{
+  "showGrid": true,
+  "gridType": "utm",
+  "gridInterval": 0,
+  "showInset": true,
+  "insetBox": { "x": 0.72, "y": 0.62, "w": 0.22, "h": 0.25 },
+  "mapFrameBox": { "x": 0.05, "y": 0.12, "w": 0.9, "h": 0.8 },
+  "elementOffsets": { "legend": { "dx": 0.02, "dy": 0.04, "scale": 1.2 } }
+}
+```
 
 Unknown or malformed values fall back to the default for that field, so a
 hand-edited file never leaves the composer in an unusable state. Per-session
@@ -367,6 +404,37 @@ off in the app does not edit it.
   }
 }
 ```
+
+A `geojson` layer renders from its inline `geojson` FeatureCollection. A layer
+may instead reference its data by URL and leave `geojson` out:
+
+```json
+{
+  "id": "fields",
+  "name": "Field boundaries",
+  "type": "geojson",
+  "source": { "type": "geojson", "data": "https://example.com/fields.geojson" },
+  "visible": true,
+  "opacity": 1,
+  "style": { "fillColor": "#3b82f6" }
+}
+```
+
+When the project opens, GeoLibre fetches `source.data` (or, failing that,
+`source.url`) and draws the result. The reference must be an absolute
+http(s) URL or a root-relative path (`/data/fields.geojson`, resolved against
+the page the app is served from; the desktop app accepts absolute URLs only,
+since a leading `/` is a filesystem path there), and the server must allow
+CORS for a cross-origin URL. Opening such a project contacts every host it
+names, as tile and service layers already do. A layer whose data cannot be
+fetched, or whose reference is in neither form, stays in the project, empty,
+with a warning. Saving the project keeps the URL reference rather than
+embedding the downloaded features, unless they were edited in the app, in
+which case the edited features are embedded. Autosave, Project History and
+collaboration snapshots keep the reference the same way, and fetch the data
+again when they are restored. Share and the standalone HTML export, which must work on
+their own, embed the downloaded features. When a layer has both an inline
+`geojson` and a URL, the inline copy is drawn and the URL is not fetched.
 
 A layer can define an optional `capabilities` set (`query`, `create`, `update`,
 `delete`, `export`) to explicitly declare allowed user and session actions. Each

@@ -13,8 +13,10 @@
  */
 import type * as Proj4 from "proj4";
 import {
+  assertImportedDocumentCopiesAvailable,
   clearExternalNativePaintBridge,
   setExternalNativePaintBridge,
+  rebaseImportedDocumentLayer,
   useAppStore,
   type AppState,
   explainS3ReadError,
@@ -105,6 +107,7 @@ import {
   openLocalDataFileWithFallback,
   pickVectorFilesWithSidecars,
   readVectorFileWithSidecars,
+  saveBinaryFileWithFallback,
   saveTextFileWithFallback,
 } from "./tauri-io";
 import {
@@ -163,11 +166,12 @@ export interface AppApiHost extends Pick<
   | "getLastGeometryEditEnd"
   | "subscribeGeometryEdit"
   | "isPluginEngineSupported"
-  | "maplibreGeoEditorPlugin"
   | "startLayerGeometryEdit"
   | "addLidarLayerFromUrl"
   | "addLidarLayerFromBytes"
 > {
+  /** Metadata needed to decide whether the edit session supports the engine. */
+  maplibreGeoEditorPlugin: Parameters<PluginsModule["isPluginEngineSupported"]>[0];
   /** The shared plugin manager, for `activatePlugin`/`deactivatePlugin`. */
   plugins: Pick<
     PluginManager,
@@ -868,6 +872,35 @@ export function createAppAPI(
         console.error(`Could not export ${filename}.`, error);
       });
     },
+    saveBinaryFile: async (
+      filename: string,
+      data: Blob | Uint8Array,
+      options?: GeoLibreFileDialogOptions,
+    ) => {
+      const extensions = options?.extensions?.length ? options.extensions : ["bin"];
+      const description = options?.description ?? (extensions[0]?.toUpperCase() || "BIN");
+      const mimeType = options?.mimeType ?? "application/octet-stream";
+      const acceptMime = mimeType.split(";")[0].trim() || "application/octet-stream";
+      let defaultName = filename;
+      if (options?.promptName && browserSaveFallsBackToDownload()) {
+        const chosen = await useFileNamePrompt.getState().prompt({
+          defaultName: filename,
+        });
+        if (chosen === null) return null;
+        defaultName = ensureFileExtension(chosen, extensions);
+      }
+      return saveBinaryFileWithFallback(data, {
+        defaultName,
+        filters: [{ name: description, extensions }],
+        browserTypes: [
+          {
+            description,
+            accept: { [acceptMime]: extensions.map((ext) => `.${ext}`) },
+          },
+        ],
+        mimeType,
+      });
+    },
     exportGeoParquetFile: async (filename: string, data: FeatureCollection) => {
       const { exportVectorLayer } = await import("./vector-export");
       return exportVectorLayer(data, "geoparquet", filename);
@@ -883,7 +916,9 @@ export function createAppAPI(
     registerExternalNativeLayer: (registration: GeoLibreExternalNativeLayerRegistration) => {
       const state = useAppStore.getState();
       const existing = state.layers.find((layer) => layer.id === registration.id);
-      const layer = createExternalNativeStoreLayer(registration, existing);
+      const incoming = createExternalNativeStoreLayer(registration, existing);
+      assertImportedDocumentCopiesAvailable([incoming], state.nativeDocumentCopyError);
+      const layer = rebaseImportedDocumentLayer(incoming, state.nativeDocumentCopyRoot);
       // A re-registration that omits paintBridge drops the previous one, so the
       // plugin owns the bridge the same way it owns `style`/`source`. Set it
       // before the store write so the first sync already sees it.

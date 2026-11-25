@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import * as maplibregl from "maplibre-gl";
+import { EDGE_LENGTH_LAYER_ID, EDGE_LENGTH_SOURCE_ID } from "../packages/map/src/edge-lengths";
 import {
   DEFAULT_LAYER_STYLE,
   DEFAULT_PROJECT_PREFERENCES,
@@ -16,6 +17,10 @@ import {
   MapController,
   storyScaledPaintValue,
 } from "../packages/map/src/map-controller";
+import {
+  createPMTilesStoreLayer,
+  pmtilesLineDecorationLayerId,
+} from "../packages/map/src/pmtiles-layer";
 
 // Internal shape of MapController we reach into to inject a fake map. The
 // controller only ever constructs a real maplibregl.Map through init(), which
@@ -1661,6 +1666,34 @@ describe("MapController camera and query helpers", () => {
     assert.equal(controller.identifyFeatures([0, 0], "b").length, 1);
   });
 
+  it("fades and restores PMTiles line decorations along with their archive", () => {
+    const { map, fake } = makeFakeMap();
+    const controller = controllerWith(map);
+    const base = createPMTilesStoreLayer({
+      id: "flow",
+      name: "Flow",
+      url: "https://example.org/flow.pmtiles",
+      tileType: "vector",
+      sourceLayers: ["streams"],
+    });
+    const layer = { ...base, style: { ...base.style, lineDecoration: "arrow" as const } };
+    controller.syncLayers([layer]);
+    const id = pmtilesLineDecorationLayerId(layer.id, "streams");
+    assert.ok(fake.layers.has(id));
+    fake.calls.length = 0;
+    controller.setStoryLayerOpacity(layer.id, 0.25, 0);
+    const writes = () =>
+      fake.calls.filter(
+        (call) =>
+          call.method === "setPaintProperty" &&
+          call.args[0] === id &&
+          call.args[1] === "icon-opacity",
+      );
+    assert.equal(writes().at(-1)?.args[2], 0.25);
+    controller.restoreLayerStyles();
+    assert.equal(writes().at(-1)?.args[2], 1);
+  });
+
   it("writes story opacity to the native paint property in place of the layer opacity", () => {
     const { map, fake } = makeFakeMap();
     const controller = controllerWith(map);
@@ -2438,6 +2471,29 @@ describe("MapController story-map layer helpers", () => {
     assert.equal(fill["fill-opacity"], 0);
   });
 
+  it("setStoryLayerOpacity fades a PMTiles archive's line decorations with it", () => {
+    const { map, fake } = makeFakeMap();
+    const controller = controllerWith(map);
+    const archive = createPMTilesStoreLayer({
+      id: "flow",
+      name: "Flow paths",
+      url: "https://example.org/flow.pmtiles",
+      tileType: "vector",
+      sourceLayers: ["streams"],
+    });
+    controller.syncLayers([{ ...archive, style: { ...archive.style, lineDecoration: "arrow" } }]);
+    assert.ok(fake.layers.get("layer-flow-line-decoration-streams"), "decoration synced");
+
+    controller.setStoryLayerOpacity("flow", 0, 400);
+
+    const paint = fake.layers.get("layer-flow-line-decoration-streams")?.paint as Record<
+      string,
+      unknown
+    >;
+    assert.equal(paint["icon-opacity"], 0);
+    assert.deepEqual(paint["icon-opacity-transition"], { duration: 400 });
+  });
+
   it("setStoryLayerOpacity keeps the generator's own translucency when fading back in", () => {
     const { map, fake } = makeFakeMap();
     const controller = controllerWith(map);
@@ -3125,6 +3181,188 @@ describe("storyScaledPaintValue", () => {
       storyScaledPaintValue(["interpolate", ["linear"], ["zoom"], 5, 0, 10, 1], 1, 0.5),
       undefined,
       "zoom expressions must stay top-level",
+    );
+  });
+});
+
+describe("MapController edge length labels", () => {
+  // A ~100 m square parcel in Lisbon.
+  const parcelLayer = (): GeoLibreLayer => ({
+    ...pointLayer("parcels"),
+    geojson: {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          id: "parcel",
+          properties: {},
+          geometry: {
+            type: "Polygon",
+            coordinates: [
+              [
+                [-9.14, 38.72],
+                [-9.13885, 38.72],
+                [-9.13885, 38.7209],
+                [-9.14, 38.7209],
+                [-9.14, 38.72],
+              ],
+            ],
+          },
+        },
+      ],
+    },
+  });
+  const labelCount = (fake: FakeMap): number | undefined =>
+    (fake.sources.get(EDGE_LENGTH_SOURCE_ID)?.data as { features: unknown[] } | undefined)?.features
+      .length;
+
+  it("labels the highlighted polygon's sides when switched on, above the highlight", () => {
+    const { map, fake } = makeFakeMap();
+    Object.assign(map as object, { isStyleLoaded: () => true });
+    const controller = controllerWith(map);
+    const layer = parcelLayer();
+    controller.highlightFeature(layer, ["parcel"]);
+    assert.equal(fake.sources.has(EDGE_LENGTH_SOURCE_ID), false);
+
+    controller.setEdgeLengthLabels(true);
+    assert.equal(labelCount(fake), 4);
+    const order = (map as { getLayersOrder: () => string[] }).getLayersOrder();
+    assert.equal(order.at(-1), EDGE_LENGTH_LAYER_ID);
+
+    controller.setEdgeLengthLabels(false);
+    assert.equal(fake.layers.has(EDGE_LENGTH_LAYER_ID), false);
+    assert.equal(fake.sources.has(EDGE_LENGTH_SOURCE_ID), false);
+  });
+
+  it("follows the highlight to the next selection, and clears with it", () => {
+    const { map, fake } = makeFakeMap();
+    Object.assign(map as object, { isStyleLoaded: () => true });
+    const controller = controllerWith(map);
+    const layer = parcelLayer();
+    controller.setEdgeLengthLabels(true);
+    controller.highlightFeature(layer, ["parcel"]);
+    assert.equal(labelCount(fake), 4);
+    controller.highlightFeature(layer, null);
+    assert.equal(labelCount(fake), undefined);
+    controller.highlightFeature(layer, ["parcel"]);
+    controller.clearFeatureHighlight();
+    assert.equal(labelCount(fake), undefined);
+    assert.equal(fake.layers.has(EDGE_LENGTH_LAYER_ID), false);
+  });
+
+  it("adds no label layer while switched off", () => {
+    const { map, fake } = makeFakeMap();
+    Object.assign(map as object, { isStyleLoaded: () => true });
+    const controller = controllerWith(map);
+    const layer = parcelLayer();
+    controller.setEdgeLengthLabels(true);
+    controller.setEdgeLengthLabels(false);
+    controller.highlightFeature(layer, ["parcel"]);
+    controller.highlightFeature(layer, ["parcel"]);
+    assert.equal(
+      fake.calls.some(
+        (c) => c.method === "addLayer" && (c.args[0] as { id: string }).id === EDGE_LENGTH_LAYER_ID,
+      ),
+      false,
+    );
+  });
+
+  it("redraws the highlight and its labels after the style is replaced", () => {
+    // A custom CRS switch replaces the style without the selection replay a
+    // basemap switch gets.
+    const { map, fake } = makeFakeMap();
+    Object.assign(map as object, { isStyleLoaded: () => true });
+    const controller = controllerWith(map);
+    const layer = parcelLayer();
+    controller.setEdgeLengthLabels(true);
+    controller.highlightFeature(layer, ["parcel"]);
+    const styleMap = map as {
+      removeLayer: (id: string) => void;
+      removeSource: (id: string) => void;
+    };
+    for (const id of [...fake.layers.keys()]) styleMap.removeLayer(id);
+    for (const id of [...fake.sources.keys()]) styleMap.removeSource(id);
+
+    (controller as unknown as { restoreHighlight: () => void }).restoreHighlight();
+    assert.equal(labelCount(fake), 4);
+    assert.ok(fake.sources.size > 1, "the highlight source is back too");
+    const order = (map as { getLayersOrder: () => string[] }).getLayersOrder();
+    assert.equal(order.at(-1), EDGE_LENGTH_LAYER_ID);
+  });
+
+  for (const clear of [false, true]) {
+    it(`restores ${clear ? "a cleared selection" : "the latest selection"} changed during a CRS style load`, () => {
+      const { map, fake } = makeFakeMap();
+      const controller = controllerWith(map);
+      controller.setEdgeLengthLabels(true);
+      controller.highlightFeature(parcelLayer(), ["parcel"]);
+      const styleMap = map as {
+        removeLayer: (id: string) => void;
+        removeSource: (id: string) => void;
+      };
+      for (const id of [...fake.layers.keys()]) styleMap.removeLayer(id);
+      for (const id of [...fake.sources.keys()]) styleMap.removeSource(id);
+      internals(controller).styleReady = false;
+      const replacement = parcelLayer();
+      const geometry = replacement.geojson!.features[0].geometry;
+      assert.equal(geometry.type, "Polygon");
+      if (geometry.type === "Polygon")
+        for (const ring of geometry.coordinates) for (const point of ring) point[0] += 1;
+      controller.highlightFeature(replacement, clear ? null : ["parcel"]);
+      assert.equal(fake.sources.size, 0, "no style writes before readiness");
+      internals(controller).styleReady = true;
+      (controller as unknown as { restoreHighlight: () => void }).restoreHighlight();
+      if (clear) {
+        assert.equal(labelCount(fake), undefined);
+        assert.equal(fake.sources.size, 0);
+      } else {
+        assert.equal(labelCount(fake), 4);
+        const data = fake.sources.get(EDGE_LENGTH_SOURCE_ID)!.data as {
+          features: { geometry: { coordinates: number[][] } }[];
+        };
+        assert.ok(
+          data.features.every((feature) =>
+            feature.geometry.coordinates.every((point) => point[0] > -9),
+          ),
+        );
+      }
+    });
+  }
+
+  it("uses the incoming style font when persistent style listeners restore labels before once listeners", () => {
+    const { map, fake } = makeFakeMap();
+    const controller = controllerWith(map);
+    const styleMap = map as {
+      on: (event: string, listener: () => void) => void;
+      addLayer: (layer: Record<string, unknown>) => void;
+      removeLayer: (id: string) => void;
+      removeSource: (id: string) => void;
+    };
+    styleMap.on("style.load", () =>
+      (controller as unknown as { restoreHighlight: () => void }).restoreHighlight(),
+    );
+    styleMap.addLayer({
+      id: "old-labels",
+      type: "symbol",
+      layout: { "text-field": "{name}", "text-font": ["Outgoing Font"] },
+    });
+    controller.setEdgeLengthLabels(true);
+    controller.highlightFeature(parcelLayer(), ["parcel"]);
+    assert.deepEqual(
+      (fake.layers.get(EDGE_LENGTH_LAYER_ID)!.layout as Record<string, unknown>)["text-font"],
+      ["Outgoing Font"],
+    );
+    for (const id of [...fake.layers.keys()]) styleMap.removeLayer(id);
+    for (const id of [...fake.sources.keys()]) styleMap.removeSource(id);
+    styleMap.addLayer({
+      id: "new-labels",
+      type: "symbol",
+      layout: { "text-field": "{name}", "text-font": ["Incoming Font"] },
+    });
+    fake.emit("style.load");
+    assert.deepEqual(
+      (fake.layers.get(EDGE_LENGTH_LAYER_ID)!.layout as Record<string, unknown>)["text-font"],
+      ["Incoming Font"],
     );
   });
 });

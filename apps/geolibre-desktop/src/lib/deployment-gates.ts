@@ -33,6 +33,7 @@ const COMMAND_CAPABILITY_PREFIXES: ReadonlyArray<readonly [string, DeploymentCap
   // the palette.
   ["project.print-layout", "export:data"],
   ["project.share", "export:data"],
+  ["project.export-geojson-zip", "export:data"],
   // Includes opening a different project: a deployment that pins what may be
   // authored also pins which project is on screen.
   ["project.", "project:edit"],
@@ -118,6 +119,17 @@ function all(...privileges: AppPrivilege[]): CommandPrivilegeRule {
   return { privileges, mode: "all" };
 }
 
+/** Raster tools (`proc.raster.<kind>`) that run only in the browser. */
+const BROWSER_ONLY_RASTER_TOOLS = [
+  "change-difference",
+  "ndvi-change",
+  "transition-matrix",
+  "sar-db",
+  "speckle-filter",
+  "sar-rgb",
+  "flood-map",
+] as const;
+
 /**
  * The application privileges each command family needs, keyed by command-id
  * prefix.
@@ -143,6 +155,12 @@ const COMMAND_PRIVILEGE_PREFIXES: ReadonlyArray<readonly [string, CommandPrivile
   // palette. `proc.vector.*` is deliberately absent: Turf runs client-side.
   ["proc.segmentation", all("processing:run", "processing:sidecar")],
   ["proc.conversion.", all("processing:run", "processing:sidecar")],
+  // The raster Change detection and SAR tools have no sidecar worker; they run
+  // in the browser only, so the Processing menu lists them outside the
+  // sidecar gate and so does the palette.
+  ...BROWSER_ONLY_RASTER_TOOLS.map(
+    (kind) => [`proc.raster.${kind}`, any("processing:run")] as const,
+  ),
   ["proc.raster.", all("processing:run", "processing:sidecar")],
   // Two catalog browsers filed under `proc.` that add remote imagery rather than
   // run a tool. Classified with the Processing menu's own gates for them, so the
@@ -154,6 +172,7 @@ const COMMAND_PRIVILEGE_PREFIXES: ReadonlyArray<readonly [string, CommandPrivile
   // collaboration both put the project on a server outside this machine. Matches
   // how the Project menu gates the same three actions.
   ["project.print-layout", any("export:image")],
+  ["project.export-geojson-zip", any("export:data")],
   ["project.share", any("project:share")],
   ["project.collaborate", any("project:share")],
   // Covers `project.save-as` as well as `project.save`.
@@ -235,6 +254,7 @@ const PROJECT_MENU_ITEM_CAPABILITIES: Readonly<Record<string, DeploymentCapabili
   "project.history": "project:edit",
   "project.save": "project:edit",
   "project.saveAs": "project:edit",
+  "project.saveLayerEdits": "project:edit",
   "project.duplicate": "project:edit",
   "project.saveAsTemplate": "project:edit",
   "project.collaborate": "project:edit",
@@ -244,6 +264,7 @@ const PROJECT_MENU_ITEM_CAPABILITIES: Readonly<Record<string, DeploymentCapabili
   "project.exportHtml": "export:data",
   "project.exportLayerStyles": "export:data",
   "project.exportLayers": "export:data",
+  "project.exportGeojsonZip": "export:data",
   "project.print": "export:data",
   "project.printLayout": "export:data",
   "project.offlineRegion": "export:data",

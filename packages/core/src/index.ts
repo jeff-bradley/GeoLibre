@@ -1,3 +1,13 @@
+export {
+  DEFAULT_GEO_EDITOR_SETTINGS,
+  DEFAULT_GEO_EDITOR_SNAP_TOLERANCE_PX,
+  GEO_EDITOR_SNAP_TOLERANCE_RANGE,
+  geoEditorSnapTolerancePx,
+  normalizeGeoEditorSettings,
+  isGeoEditorFieldName,
+  type GeoEditorSettings,
+  type GeoEditorAttributeField,
+} from "./geo-editor-settings";
 export * from "./types";
 export * from "./tile-address";
 export * from "./diagram";
@@ -14,6 +24,7 @@ export * from "./geojson-z";
 export * from "./antimeridian";
 export * from "./color-ramp";
 export * from "./paths";
+export * from "./imported-document-paths";
 export * from "./routing";
 export * from "./polyline";
 export * from "./vector-color";
@@ -46,6 +57,7 @@ export * from "./i3s-building-state";
 export * from "./project-diff";
 export * from "./style-library";
 export * from "./layer-library";
+export * from "./remote-geojson";
 export * from "./layer-defaults";
 export * from "./layer-style-clipboard";
 export * from "./layer-style-file";
@@ -87,6 +99,7 @@ export {
   resolveIdentifyTarget,
   projectPathLabel,
   registerProjectRestoreHistory,
+  reserveLayerSourceRemoval,
   subscribeProjectRestoreHistory,
   redo,
   undo,
@@ -105,12 +118,14 @@ export {
 } from "./store";
 export {
   NO_LAYERS,
+  createLayerSliceSelector,
   selectLayerById,
   selectLayerIds,
   selectLayerSummaries,
   selectLayersWhen,
   useLayer,
   useLayerIds,
+  useLayerSlices,
   useLayerSummaries,
   useLayersWhen,
   type LayerSummary,
@@ -289,6 +304,7 @@ export {
   datumShiftFor,
   installCogTilerDatumShift,
   withDatumShift,
+  normalizeProj4Definition,
   withGeoKeysDatumShift,
   withWktDatumShift,
 } from "./datum-shift";

@@ -87,7 +87,11 @@ export {
 } from "./cog-dem-source";
 export {
   registerPMTilesArchive,
+  registerPMTilesSource,
+  registerPMTilesRangeSource,
+  getRegisteredPMTilesArchive,
   unregisterPMTilesArchive,
+  unregisterPMTilesSource,
   ensureRemotePMTilesArchive,
 } from "./pmtiles-archive";
 export { readRemotePMTilesInfo, readPMTilesArchiveInfo } from "./pmtiles-layer";
@@ -160,6 +164,7 @@ export {
   getOfflineBasemapStyle,
   isOfflineBasemapSentinel,
   registerOfflineBasemapStyle,
+  registerPersistentOfflineBasemapStyle,
   OFFLINE_BASEMAP_SENTINEL_PREFIX,
   PROTOMAPS_FLAVORS,
   type ProtomapsBasemapStyleOptions,
@@ -173,6 +178,7 @@ export {
 } from "./feature-selection";
 export { isPlaceholderLayer, placeholderMessage } from "./placeholders";
 export { identifyStyleLayerIds } from "./identify-layer-ids";
+export { styleLayerZoomRange } from "./layer-sync";
 export { createIdentifyPopupElement, type IdentifyPopupOptions } from "./feature-popup";
 export { createBlankMapStyle, resolveMapStyle } from "./basemap-style";
 export { classifyLayer, layerKindSupport } from "./layer-kind";

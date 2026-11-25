@@ -1,4 +1,6 @@
+import { updateGeoJsonSourceData } from "./geojson-source-data";
 import { showGlSearchResult } from "./gl-search-result";
+import { resolveMapPixelRatio, watchMapPixelRatio } from "./mobile-pixel-ratio";
 import {
   antimeridianAwareBbox,
   BLANK_BASEMAP,
@@ -53,12 +55,22 @@ import {
   mbtilesStyleLayerIds,
   externalSourceIdsFor,
   hasPendingExternalNativeFilters,
+  hasLineGapLabels,
   hasZoomDependentClusterFilter,
+  invalidateTextFontForMapStyle,
   removeLayerFromMap,
   styleValuesEqual,
   syncLayer,
+  textFontForMapStyle,
   vectorTileStyleLayerIds,
 } from "./layer-sync";
+import {
+  EDGE_LENGTH_LAYER_ID,
+  EDGE_LENGTH_SOURCE_ID,
+  edgeLengthLayer,
+  edgeLengthLines,
+} from "./edge-lengths";
+import { unregisterAllGeoJsonVtSourcesForOwner } from "./geojson-vt-protocol";
 import { globeSafeMaxZoom } from "./globe-fit-bounds";
 import { drawExtentOnCanvas } from "./extent-drawing";
 import { captureEngineImage } from "./map-capture";
@@ -69,6 +81,7 @@ import {
   syncLayerBlendModes,
 } from "./layer-blend-modes";
 import { ensureGeneratedImageHandler } from "./generated-images";
+import { pmtilesLineDecorationLayerIds } from "./pmtiles-layer";
 import { installSelectionDragGuard } from "./selection-drag-guard";
 import { installGlobePopupOcclusion } from "./globe-popup-occlusion";
 import { isMapboxStyleUrl, loadMapboxStyle, redactMapboxStyleUrl } from "./mapbox-style";
@@ -149,11 +162,13 @@ const LAYER_CONTROL_EXCLUDED_LAYERS = [
   highlightFillLayerId(),
   highlightLineLayerId(),
   highlightCircleLayerId(),
+  EDGE_LENGTH_LAYER_ID,
 ];
 const NON_BASEMAP_STYLE_LAYER_IDS = [
   highlightFillLayerId(),
   highlightLineLayerId(),
   highlightCircleLayerId(),
+  EDGE_LENGTH_LAYER_ID,
 ];
 const OPACITY_PAINT_PROPERTIES = STORY_OPACITY_PAINT_PROPERTIES;
 
@@ -381,6 +396,10 @@ export class MapController implements MapEngine {
   private basemapOpacity = 1;
   private blankBackgroundColor: string | null = null;
   private mapPreferences: MapPreferences = DEFAULT_PROJECT_PREFERENCES.map;
+  /** Whether the sides of highlighted polygons are labeled with their lengths. */
+  private edgeLengthsEnabled = false;
+  /** The features the highlight shows now, so the side labels can be redrawn. */
+  private highlightedFeatures: Feature[] = [];
   /** The custom CRS the map is drawn in (map-crs.ts); null on the default map. */
   private activeCrs: ResolvedMapCrs | null = null;
   /** The page-side converter for `activeCrs`, used to frame extents in it. */
@@ -486,6 +505,7 @@ export class MapController implements MapEngine {
       // that discard the drawing buffer after compositing (most mobile GPUs).
       // Trade-off: adds one extra framebuffer copy per frame on tiled renderers.
       canvasContextAttributes: { preserveDrawingBuffer: true },
+      pixelRatio: resolveMapPixelRatio(),
       // The map's only request transform: plugins register headers for their
       // tile services rather than replacing it (see tile-request-headers.ts).
       transformRequest: transformTileRequest,
@@ -495,6 +515,10 @@ export class MapController implements MapEngine {
     // drag of the selection in WebKit; see selection-drag-guard.ts.
     this.selectionDragGuardDispose?.();
     this.selectionDragGuardDispose = installSelectionDragGuard(this.map.getCanvasContainer());
+    this.pixelRatioWatchDispose?.();
+    this.pixelRatioWatchDispose = watchMapPixelRatio((ratio) => {
+      this.map?.setPixelRatio(ratio);
+    });
     installGlobePopupOcclusion(maplibregl);
     // Per-layer blend modes wrap MapLibre's render loop, so they have to be in
     // place before the first frame. Feature-detected: an unsupported build
@@ -522,6 +546,7 @@ export class MapController implements MapEngine {
       this.applyBasemapOpacity();
       this.setBlankBackgroundColor(this.blankBackgroundColor);
       this.addLayerControl();
+      this.restoreHighlight();
     };
     this.map.on("style.load", handleStyleReady);
     this.map.once("load", handleStyleReady);
@@ -779,6 +804,14 @@ export class MapController implements MapEngine {
    */
   private getStoryStyleLayerIds(layer: GeoLibreLayer): string[] {
     const ids = this.getNativeLayerIds(layer);
+    if (layer.type === "pmtiles") {
+      // Vector archives draw their own line decorations, one per source layer.
+      const seen = new Set(ids);
+      for (const id of pmtilesLineDecorationLayerIds(layer)) {
+        if (!seen.has(id) && this.map?.getLayer(id)) ids.push(id);
+      }
+      return ids;
+    }
     if (layer.type !== "geojson") return ids;
     const seen = new Set(ids);
     for (const id of [
@@ -1054,6 +1087,9 @@ export class MapController implements MapEngine {
     this.removePendingNativeFilterListener();
     this.selectionDragGuardDispose?.();
     this.selectionDragGuardDispose = null;
+    this.pixelRatioWatchDispose?.();
+    this.pixelRatioWatchDispose = null;
+    if (this.map) unregisterAllGeoJsonVtSourcesForOwner(this.map);
     this.map?.remove();
     this.map = null;
     this.styleReady = false;
@@ -1281,6 +1317,9 @@ export class MapController implements MapEngine {
     // or both).
     this.scaleControl?.setUnit(preferences.scaleUnit);
     this.scaleControl?.refresh();
+    // The side labels are in the scale bar's unit system, and the ellipsoid
+    // they are measured on may have changed too.
+    if (this.edgeLengthsEnabled && this.highlightedFeatures.length > 0) this.syncEdgeLengths();
   }
 
   /**
@@ -1485,7 +1524,7 @@ export class MapController implements MapEngine {
 
   /**
    * Keep a `zoomend` resync attached exactly while some clustered layer holds a
-   * zoom-dependent authored filter.
+   * zoom-dependent authored filter, or some layer draws contour-style gap labels.
    *
    * MapLibre clusters at the source, so such a filter is pre-applied to the
    * source data once per sync rather than re-evaluated by the renderer with the
@@ -1498,7 +1537,9 @@ export class MapController implements MapEngine {
    * @param layers The layers just synced.
    */
   private syncClusterZoomListener(layers: GeoLibreLayer[]): void {
-    const wanted = hasZoomDependentClusterFilter(layers);
+    // Contour-style gap labels are placed for one zoom bucket, so they need
+    // the same resync to re-place (and re-cut) when the zoom changes.
+    const wanted = hasZoomDependentClusterFilter(layers) || hasLineGapLabels(layers);
     if (wanted === (this.clusterZoomHandler !== null)) return;
     if (!wanted) {
       this.removeClusterZoomListener();
@@ -1886,6 +1927,7 @@ export class MapController implements MapEngine {
 
   private extentDrawingDispose: (() => void) | null = null;
   private selectionDragGuardDispose: (() => void) | null = null;
+  private pixelRatioWatchDispose: (() => void) | null = null;
 
   getRenderSurface() {
     return this.map;
@@ -2233,14 +2275,13 @@ export class MapController implements MapEngine {
     featureId: string | string[] | null,
     options: { fit?: boolean } = {},
   ): void {
-    if (!this.isStyleReady()) return;
-
     const ids = (Array.isArray(featureId) ? featureId : featureId ? [featureId] : []).filter(
       (id) => id != null,
     );
 
     if (!layer?.geojson || ids.length === 0) {
       this.syncHighlight(EMPTY_HIGHLIGHT);
+      this.setHighlightedFeatures([]);
       return;
     }
 
@@ -2255,6 +2296,7 @@ export class MapController implements MapEngine {
       .filter((feature): feature is Feature => feature?.geometry != null);
     if (features.length === 0) {
       this.syncHighlight(EMPTY_HIGHLIGHT);
+      this.setHighlightedFeatures([]);
       return;
     }
 
@@ -2263,14 +2305,74 @@ export class MapController implements MapEngine {
       features: features as Feature<Geometry>[],
     };
     this.syncHighlight(featureCollection);
+    this.setHighlightedFeatures(features);
 
-    if (options.fit) {
+    if (options.fit && this.isStyleReady()) {
       this.fitFeature(featureCollection);
     }
   }
 
   clearFeatureHighlight(): void {
     this.syncHighlight(EMPTY_HIGHLIGHT);
+    this.setHighlightedFeatures([]);
+  }
+
+  setEdgeLengthLabels(enabled: boolean): void {
+    if (enabled === this.edgeLengthsEnabled) return;
+    this.edgeLengthsEnabled = enabled;
+    this.syncEdgeLengths();
+  }
+
+  /**
+   * Redraw the selection highlight and its side labels after the style was
+   * replaced. A basemap switch replays the selection from the store, but a
+   * custom CRS switch replaces the style too and nothing else redraws them.
+   */
+  private restoreHighlight(): void {
+    // Persistent listeners run before the font cache's one-time listener.
+    // Resolve the incoming style's font before rebuilding helper labels.
+    if (this.map) invalidateTextFontForMapStyle(this.map);
+    if (this.highlightedFeatures.length === 0) return;
+    this.syncHighlight({
+      type: "FeatureCollection",
+      features: this.highlightedFeatures as Feature<Geometry>[],
+    });
+    this.syncEdgeLengths();
+  }
+
+  private setHighlightedFeatures(features: Feature[]): void {
+    this.highlightedFeatures = features;
+    this.syncEdgeLengths();
+  }
+
+  /**
+   * Draw the side labels of the highlighted polygons, or clear them when the
+   * labels are off or nothing is highlighted. Called after the highlight
+   * itself, so the label layer lands above the highlight outline.
+   */
+  private syncEdgeLengths(): void {
+    if (!this.isStyleReady() || !this.map) return;
+    const map = this.map;
+    const data =
+      this.edgeLengthsEnabled && this.highlightedFeatures.length > 0
+        ? edgeLengthLines(this.highlightedFeatures, { unit: this.mapPreferences.scaleUnit })
+        : EMPTY_HIGHLIGHT;
+    if (data.features.length === 0) {
+      // Off, nothing selected, or over the cap: take the layer out rather
+      // than keep re-adding an empty one on every selection change.
+      if (map.getLayer(EDGE_LENGTH_LAYER_ID)) map.removeLayer(EDGE_LENGTH_LAYER_ID);
+      if (map.getSource(EDGE_LENGTH_SOURCE_ID)) map.removeSource(EDGE_LENGTH_SOURCE_ID);
+      return;
+    }
+    const source = map.getSource(EDGE_LENGTH_SOURCE_ID);
+    if (source) {
+      updateGeoJsonSourceData(source as maplibregl.GeoJSONSource, data);
+    } else {
+      map.addSource(EDGE_LENGTH_SOURCE_ID, { type: "geojson", data });
+    }
+    this.ensureHighlightLayer(
+      edgeLengthLayer(textFontForMapStyle(map)) as maplibregl.AddLayerObject,
+    );
   }
 
   /** Current map projection, normalized to the two values we persist. */
@@ -2458,7 +2560,7 @@ export class MapController implements MapEngine {
 
     const source = map.getSource(highlightSourceId());
     if (source) {
-      (source as maplibregl.GeoJSONSource).setData(featureCollection);
+      updateGeoJsonSourceData(source as maplibregl.GeoJSONSource, featureCollection);
     } else {
       map.addSource(highlightSourceId(), {
         type: "geojson",
@@ -2536,7 +2638,10 @@ export class MapController implements MapEngine {
 
   private addLayerControl(): boolean {
     if (!this.map || !this.controlVisibility["layer-control"]) return false;
-    return this.layerControlHost.add(this.controlPositions["layer-control"]);
+    return (
+      this.layerControlHost.add(this.controlPositions["layer-control"]) ||
+      this.layerControlHost.isMounted()
+    );
   }
 
   private removeLayerControl(): void {
