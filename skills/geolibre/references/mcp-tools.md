@@ -24,7 +24,8 @@ Pick by what the data **is**:
 | A PMTiles archive, or a vector tile service | `add_tiles_layer` | `kind="pmtiles"` (with `tile_type`) or `kind="vector-tiles"`. |
 | A WMS or WMTS endpoint | `add_ogc_layer` | `service="wms"` or `"wmts"`. |
 | A WFS feature type | `add_wfs_layer` | Fetched by the app each time the project opens; the endpoint must return GeoJSON. |
-| An ArcGIS REST MapServer, ImageServer, or FeatureServer layer | `add_arcgis_layer` | `service="map"`, `"image"`, or `"feature"`. No tokens. A VectorTileServer goes to `add_tiles_layer`. |
+| An ArcGIS REST MapServer, ImageServer, or FeatureServer layer | `add_arcgis_layer` | `service="map"`, `"image"`, or `"feature"`; `tiled=True` uses a validated public map/image cache. No tokens. A VectorTileServer goes to `add_arcgis_vector_tile_layer`. |
+| An ArcGIS VectorTileServer | `add_arcgis_vector_tile_layer` | Drawn with the service's own style, read once and stored. Public services only (no tokens or portal items); metadata reads are capped at 2 MiB / 8 MiB with a 30-second deadline each. |
 | A Zarr data cube (climate, ocean, imagery stacks) | `add_zarr_layer` | One `variable`, sliced with `selector`. For a public HTTP(S) Icechunk repository, set `icechunk_branch="main"`. Local stores need a session reader. |
 | A georeferenced video | `add_video_layer` | `https://` URLs plus four corner coordinates. |
 | A LAS/LAZ/COPC/EPT point cloud | `add_lidar_layer` | COPC and EPT stream by level of detail; the app's Point Cloud Annotation plugin can label it. |
@@ -98,9 +99,11 @@ add_ogc_layer(path, name, service, endpoint, layers=None, styles="",
 add_wfs_layer(path, name, endpoint, type_name, version="2.0.0",
               output_format="application/json", srs_name="EPSG:4326",
               max_features=1000, index=None)
-add_arcgis_layer(path, name, url, service="map", sublayers=None,
+add_arcgis_layer(path, name, url, service="map", tiled=False, sublayers=None,
                  rendering_rule=None, max_features=None, bounds=None,
                  attribution=None, index=None)
+add_arcgis_vector_tile_layer(path, url, name=None, bounds=None, attribution=None,
+                             index=None)
 add_zarr_layer(path, name, url, variable, selector=None, clim=None,
                colormap=None, bounds=None, crs=None, index=None, icechunk_branch=None)
 add_video_layer(path, name, urls, coordinates, index=None)
@@ -163,7 +166,17 @@ add_cesium_kml_layer(path, name, url=None, data=None, index=None)
   MapServer, `rendering_rule` such as `{"rasterFunction": "Hillshade"}` for
   an ImageServer). `feature` takes a layer URL ending in `/<id>` and loads the
   features in view on the MapLibre renderer. Pass `bounds` so zoom to layer
-  works.
+  works. `tiled=True` fetches public map/image metadata and validates its XYZ
+  grid before saving a `/tile/{z}/{y}/{x}` source, tile size and zoom range.
+  This mode refuses dynamic sublayers/rendering rules, incompatible grids and
+  raw LERC caches; use the default export mode for dynamic rendering. Public
+  metadata reads are limited to 2 MiB with a 30-second deadline checked before
+  and after each read, including public-address checks on redirects. An
+  in-flight socket read can delay reporting the deadline error until it
+  finishes or reaches its 30-second socket timeout. The declared grid must stay within one
+  pixel of the standard XYZ grid over each full zoom-level extent.
+  Connection, redirects and headers use the socket inactivity timeout; elapsed
+  time is checked only around body reads, without hard wall-clock cancellation.
 - `add_zarr_layer`: `selector` fixes the non-spatial dimensions
   (`{"time": 0}`), `clim` is the `[min, max]` color range. The app re-adds
   the layer through its Zarr control on open and gives it a new id.
@@ -388,13 +401,19 @@ Positions are `top-left`, `top-right`, `bottom-left`, `bottom-right`.
 ```text
 show_map(path)
 get_map_preview(path)
+save_map_preview_state(preview_id, expected_version, map_view=None, layer_visibility=None)
+apply_map_preview_style(preview_id, expected_version, layer_id, style)
 approve_map_origin(preview_id, origin)
 fetch_map_resource(preview_id, grant, url, offset=None, length=None)
 close_map_preview(preview_id)
 ```
 
 `show_map` renders the project inline in MCP Apps clients. The other preview
-tools are app-only plumbing; never call them directly. The preview asks for
+tools are app-only plumbing; never call them directly. Opening a preview does
+not write the project; `save_map_preview_state` and `apply_map_preview_style`
+persist explicit user-triggered camera, layer visibility, or bounded layer
+style updates strictly to the preview session's bound file after checking the
+on-disk SHA-256 `expected_version`. The preview asks for
 consent in one panel listing the project's known origins, with Allow all and
 Block all actions. Newly discovered hosts are batched into that panel and still
 require approval before the Python MCP server requests public HTTP/S resources.

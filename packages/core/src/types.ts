@@ -724,6 +724,17 @@ export interface LayerStyle {
   blendMode?: BlendMode;
 }
 
+/**
+ * `metadata` flag of a control-rendered `vector-tiles` record (an external
+ * native layer, painted on the 2D map by its plugin control) whose own
+ * `style` and `source.sourceLayer` describe that paint well enough for the
+ * globe to draw it as a plain vector tile layer. The Overture Maps plugin sets
+ * it: its control adds the PMTiles layers to MapLibre directly, which the
+ * globe's control facade only records, so without this the drape's 2D sync
+ * would see an ordering-only row and draw nothing.
+ */
+export const DRAPE_AS_VECTOR_TILES = "drapeAsVectorTiles";
+
 export const DEFAULT_LAYER_STYLE: LayerStyle = projectConstants.DEFAULT_LAYER_STYLE as LayerStyle;
 
 /**
@@ -1270,20 +1281,65 @@ export interface EditorTrackingConfig {
 export type FieldVisibility = "hidden" | "excluded";
 
 /**
- * Explicit capability flags defining what actions a user/session may perform on a layer.
+ * Resolved boolean capability flags for a layer.
+ */
+export interface LayerCapabilityFlags {
+  /** Can the layer's features or attributes be queried / identified. */
+  query: boolean;
+  /** Can new features be created/added to the layer. */
+  create: boolean;
+  /** Can existing features/attributes be modified. */
+  update: boolean;
+  /** Can features be deleted from the layer. */
+  delete: boolean;
+  /** Can the layer data/symbology be exported/downloaded. */
+  export: boolean;
+}
+
+/**
+ * Explicit capability flags defining what actions a user/session may perform on a layer,
+ * plus an optional server-stored saved view reference for server-backed layers (issue #1675).
  * Any omitted capability falls back to the inferred default behavior for that layer's source.
  */
-export interface LayerCapabilities {
-  /** Can the layer's features or attributes be queried / identified. */
-  query?: boolean;
-  /** Can new features be created/added to the layer. */
-  create?: boolean;
-  /** Can existing features/attributes be modified. */
-  update?: boolean;
-  /** Can features be deleted from the layer. */
-  delete?: boolean;
-  /** Can the layer data/symbology be exported/downloaded. */
-  export?: boolean;
+export interface LayerCapabilities extends Partial<LayerCapabilityFlags> {
+  /**
+   * Optional name of a server-stored saved view definition.
+   * Only applies to server-backed per-request layers (such as PostGIS tables
+   * served through the sidecar). The actual predicate is stored and enforced
+   * server-side; editing client-side metadata cannot widen access.
+   */
+  view?: string;
+}
+
+/**
+ * Non-authoritative display metadata returned by the server describing the
+ * saved view definition applied to a server-backed layer (issue #1675).
+ */
+export interface SavedViewMetadata {
+  /** Server-configured name of the saved view. */
+  name: string;
+  /** Human-readable display label for the saved view. */
+  label?: string;
+  /** Optional description provided by the server administrator. */
+  description?: string;
+  /** Human-readable summary of the server-enforced filter predicate. */
+  filterSummary: string;
+  /** Whether an attribute WHERE predicate is enforced by the view. */
+  hasAttributeFilter?: boolean;
+  /** Whether a spatial predicate (bbox or clip polygon) is enforced by the view. */
+  hasSpatialFilter?: boolean;
+  /** Whether the view restricts rows to features created by the authenticated caller. */
+  ownFeaturesOnly?: boolean;
+  /** Whether the current caller holds a role exempt from own-features-only filtering. */
+  ownFeaturesExempt?: boolean;
+  /** Creator column matched against the authenticated caller when ownFeaturesOnly is true. */
+  creatorColumn?: string;
+  /** Optional field allowlist enforced by the server view. */
+  fields?: string[];
+  /** Optional capability restrictions enforced by the server view. */
+  capabilities?: Partial<LayerCapabilityFlags>;
+  /** Always true: reminds UI surfaces that enforcement lives on the server. */
+  enforcedServerSide: true;
 }
 
 /**
@@ -1357,10 +1413,17 @@ export interface GeoLibreLayer {
   /** A SQL Server write needs a successful table reread before it may be submitted again. */
   mssqlWritebackPending?: boolean;
   /**
-   * Explicit capability set for the layer (query, create, update, delete, export).
+   * Explicit capability set for the layer (query, create, update, delete, export)
+   * and optional server-stored saved view reference (`capabilities.view`).
    * Unset capabilities default to the inferred behavior for the layer's source kind.
    */
   capabilities?: LayerCapabilities;
+  /**
+   * Server-provided summary of the active saved view definition for honest UI
+   * display (issue #1675). Only applies to server-backed per-request layers;
+   * modifying this client-side copy never widens server enforcement.
+   */
+  savedView?: SavedViewMetadata;
   /**
    * Automatic editor tracking configuration for feature creation/updates.
    */
@@ -1898,6 +1961,18 @@ export interface MapPreferences {
    * fit regardless of this setting.
    */
   zoomToNewLayers: boolean;
+  /**
+   * Whether directional edge arrows point to selected or related features
+   * outside the current map viewport (#3456). Defaults to `false`.
+   */
+  offscreenFeatureArrows: boolean;
+  /**
+   * Optional attribute field name used to include unselected features in the
+   * same layer that share the selected feature's value when showing off-screen
+   * feature arrows (for example, an owner or group column). Absent or empty
+   * means only selected features are shown.
+   */
+  offscreenFeatureRelationField?: string;
 }
 
 export interface RuntimeEnvironmentVariable {

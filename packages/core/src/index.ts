@@ -16,6 +16,13 @@ export * from "./hyperlink";
 export * from "./photo";
 export * from "./ellipsoids";
 export * from "./geodesic";
+export {
+  solarEphemeris,
+  subsolarPoint,
+  sunPosition,
+  type SolarEphemeris,
+  type SunPosition,
+} from "./solar-position";
 export * from "./regional-basemaps";
 export * from "./cesium-imagery";
 export * from "./arcgis-projection";
@@ -38,6 +45,7 @@ export * from "./qgis-expression";
 export * from "./layer-descriptive-metadata";
 export * from "./map-click-claims";
 export * from "./popup";
+export * from "./compare";
 export * from "./joins";
 export * from "./virtual-fields";
 export * from "./quick-filters";
@@ -47,6 +55,7 @@ export * from "./zip-directory";
 export * from "./imdf-detect";
 export * from "./capabilities";
 export * from "./deployment-capabilities";
+export * from "./saved-views";
 export * from "./selection";
 export * from "./selection-actions";
 export * from "./scale-units";
@@ -99,6 +108,9 @@ export {
   resolveIdentifyTarget,
   projectPathLabel,
   registerProjectRestoreHistory,
+  notifyHistoryDelegateChanged,
+  setHistoryDelegate,
+  type HistoryDelegate,
   reserveLayerSourceRemoval,
   subscribeProjectRestoreHistory,
   redo,
@@ -170,10 +182,15 @@ export {
   nominatimResultToFeature,
   nominatimReverseResultToDisplay,
   csvRowsToGeocodeRequests,
+  csvRowsToStructuredGeocodeRequests,
+  matchCsvColumnsToLocatorFields,
   geocodeForward,
   geocodeSuggest,
   parseArcGISSuggestions,
   arcgisLocatorInputField,
+  arcgisLocatorStructuredFields,
+  arcgisLocatorRequiresStructuredInput,
+  sanitizeArcGISStructuredFields,
   geocodeReverse,
   setGeocodingFetch,
   setGeocodingTokenProvider,

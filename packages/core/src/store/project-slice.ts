@@ -218,6 +218,7 @@ export const createProjectSlice: SliceCreator<ProjectSlice> = (set, get) => ({
       selectedLayerId: null,
       selectedFeatureId: null,
       selectedFeatureIds: [],
+      comparePin: null,
       identifyLayerId: null,
       identifyLayerIds: null,
       featureSelectionActive: false,
@@ -245,6 +246,8 @@ export const createProjectSlice: SliceCreator<ProjectSlice> = (set, get) => ({
         selectByLocationLayerId: null,
         loadEditorFeaturesOpen: false,
         loadEditorFeaturesLayerId: null,
+        perFeatureExportOpen: false,
+        perFeatureExportLayerId: null,
         // A pending assistant-requested Model Builder load names a model in
         // the previous project's `savedModels`.
         modelBuilderRequestedModelId: null,
@@ -308,6 +311,7 @@ export const createProjectSlice: SliceCreator<ProjectSlice> = (set, get) => ({
       selectedLayerId,
       selectedFeatureId: null,
       selectedFeatureIds: [],
+      comparePin: null,
       featureSelectionActive: false,
       // A project that saved an Identify target (issue #2688) opens with it
       // armed; any other load disarms Identify, since the previous target
@@ -346,6 +350,8 @@ export const createProjectSlice: SliceCreator<ProjectSlice> = (set, get) => ({
         selectByLocationLayerId: null,
         loadEditorFeaturesOpen: false,
         loadEditorFeaturesLayerId: null,
+        perFeatureExportOpen: false,
+        perFeatureExportLayerId: null,
         // A pending assistant-requested Model Builder load names a model in
         // the previous project's `savedModels`.
         modelBuilderRequestedModelId: null,

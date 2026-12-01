@@ -10,7 +10,8 @@ import {
   isDuckDBQueryLayer,
   isMapClickClaimed,
   isPopupClickEnabled,
-  isPopupHoverEnabled,
+  comparePinFor,
+  wantsHoverTooltip,
   NETCDF_IMAGE_SOURCE_KIND,
   redactUrlCredentials,
   resolveLayerCapabilities,
@@ -75,6 +76,8 @@ import {
   timeSliderBridge,
 } from "./identify-sources";
 import type { MapCanvasRasterIdentify } from "./raster-identify";
+import "maplibre-gl-layer-control/style.css";
+import "./layer-control-overrides.css";
 
 export interface MapboxCanvasProps {
   accessToken: string;
@@ -391,6 +394,9 @@ export function MapboxCanvas({
         cleanupTasks.push(unsubscribe);
         const stopHoverWatch = useAppStore.subscribe((state, previous) => {
           if (!state.hoverTooltipsEnabled && previous.hoverTooltipsEnabled) removeHoverTooltip();
+          // A comparison drawn against the old pin (or none) must not outlive
+          // the change under a motionless cursor; the next move redraws.
+          else if (state.comparePin !== previous.comparePin) removeHoverTooltip();
         });
         cleanupTasks.push(stopHoverWatch);
         if (!viewId) {
@@ -486,6 +492,11 @@ export function MapboxCanvas({
           photoCursor = active;
           map.getCanvas().style.cursor = active ? "pointer" : "";
         };
+        /** The pinned feature a hovered one of `layerId` is compared with, if any. */
+        const compareFor = (layerId: string) => {
+          const pin = comparePinFor(layerId, useAppStore.getState());
+          return pin ? { pin, labels: identifyAllLabelsRef.current.compare } : null;
+        };
         /** Visible layers that show a hover tip, and the geotagged-photo layers. */
         const pointerTargets = () => {
           const next = useAppStore.getState();
@@ -496,7 +507,7 @@ export function MapboxCanvas({
           return {
             hover: new Map(
               visible
-                .filter((layer) => next.hoverTooltipsEnabled && isPopupHoverEnabled(layer.popup))
+                .filter((layer) => wantsHoverTooltip(layer, next))
                 .map((layer) => [layer.id, layer]),
             ),
             photos: new Set(
@@ -541,9 +552,14 @@ export function MapboxCanvas({
                   popup: layer.popup,
                   fieldVisibility: layer.fieldVisibility,
                   feature: hit.geometry
-                    ? { type: "Feature", properties: hit.properties, geometry: hit.geometry }
+                    ? {
+                        type: "Feature",
+                        properties: hit.properties,
+                        geometry: hit.geometry,
+                      }
                     : null,
                   zoom: map.getZoom(),
+                  compare: compareFor(layer.id),
                 })
               : null;
           if (!content) {
@@ -786,7 +802,9 @@ export function MapboxCanvas({
           const zoom = map.getZoom();
           identifyAsync(
             lngLat,
-            createIdentifyPopupElement(labels.loadingTitle, { status: labels.loading }),
+            createIdentifyPopupElement(labels.loadingTitle, {
+              status: labels.loading,
+            }),
             identifyPopupShellMaxWidth(undefined),
             async (signal) => {
               const asyncHits = await Promise.all(
@@ -833,7 +851,9 @@ export function MapboxCanvas({
                           }
                         : null;
                     }
-                    const result = await identifyRaster?.(candidate, lngLat, { signal });
+                    const result = await identifyRaster?.(candidate, lngLat, {
+                      signal,
+                    });
                     return result
                       ? {
                           layer: candidate,
@@ -888,7 +908,9 @@ export function MapboxCanvas({
             store.selectFeature(null);
             identifyAsync(lngLat, message(labels.loading), maxWidth, async (signal) => {
               try {
-                const result = await identifyPixelAt(layer.id, lngLat, { signal });
+                const result = await identifyPixelAt(layer.id, lngLat, {
+                  signal,
+                });
                 // A null result is a click off the image grid: a miss, not a failure.
                 const content = result
                   ? createIdentifyPopupElement(layer.name, pixelIdentifyProperties(result))

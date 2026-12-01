@@ -125,6 +125,12 @@ export const DATA_SOURCE_CATALOG: readonly DataSourceCatalogEntry[] = [
     tier: "intermediate",
   },
   {
+    id: "ogc-coverages",
+    section: "webServices",
+    labelKey: "toolbar.layerType.ogcCoverages",
+    tier: "intermediate",
+  },
+  {
     id: "ogc-vector-tiles",
     section: "webServices",
     labelKey: "toolbar.layerType.ogcVectorTiles",
@@ -395,6 +401,12 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     tier: "intermediate",
   },
   {
+    id: "project.exportFeatureImages",
+    menuId: "project",
+    labelKey: "toolbar.item.exportFeatureImagesEllipsis",
+    tier: "intermediate",
+  },
+  {
     id: "project.collaborate",
     menuId: "project",
     labelKey: "toolbar.item.collaborateEllipsis",
@@ -466,6 +478,12 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     tier: "intermediate",
   },
   {
+    id: "edit.pinToCompare",
+    menuId: "edit",
+    labelKey: "toolbar.item.pinToCompare",
+    tier: "intermediate",
+  },
+  {
     id: "edit.exportSelection",
     menuId: "edit",
     labelKey: "toolbar.item.exportSelection",
@@ -495,6 +513,12 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     id: "view.colorVision",
     menuId: "view",
     labelKey: "toolbar.item.colorVisionPreview",
+    tier: "intermediate",
+  },
+  {
+    id: "view.offscreenFeatureArrows",
+    menuId: "view",
+    labelKey: "toolbar.item.offscreenFeatureArrows",
     tier: "intermediate",
   },
   {
@@ -590,6 +614,12 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     id: "processing.batchTools",
     menuId: "processing",
     labelKey: "toolbar.item.batchTools",
+    tier: "advanced",
+  },
+  {
+    id: "processing.ogcProcesses",
+    menuId: "processing",
+    labelKey: "toolbar.item.ogcProcesses",
     tier: "advanced",
   },
   {

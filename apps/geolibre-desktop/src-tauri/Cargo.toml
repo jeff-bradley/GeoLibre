@@ -1,6 +1,6 @@
 [package]
 name = "geolibre-desktop"
-version = "3.10.1"
+version = "3.11.0"
 description = "GeoLibre Desktop — lightweight cloud-native desktop GIS"
 authors = ["GeoLibre Contributors"]
 edition = "2021"
@@ -89,7 +89,7 @@ ring = "0.17"
 hmac = "0.13"
 # Pinned to 1.x on purpose: this must match the bincode version
 # `tauri-plugin-persisted-scope` uses to write its scope file, which
-# `PersistedScopeState` in src/lib.rs reads and rewrites. Dependabot is told to
+# `PersistedScopeState` in src/image_scope.rs reads and rewrites. Dependabot is told to
 # skip major bumps in .github/dependabot.yml; see docs/maintenance.md.
 bincode = "1"
 # OS CSPRNG for the per-launch Jupyter token (already an indirect dep).
@@ -100,7 +100,7 @@ tauri-plugin-deep-link = "2"
 # openssl-sys cannot cross-compile for the Android NDK, and ring avoids the
 # aws-lc-rs C/CMake build. tokio, rustls and webpki-roots are already
 # indirect deps; the PostgreSQL client and pool crates are new.
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync", "time"] }
 tokio-postgres = "0.7"
 deadpool-postgres = "0.14"
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }

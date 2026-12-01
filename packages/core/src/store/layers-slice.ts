@@ -28,7 +28,7 @@ import {
 } from "../imported-document-paths";
 import { withRasterSourceDefaults } from "../raster-source-defaults";
 import { scrubPrintLayoutForRemovedLayers } from "../print-layout-config";
-import { identifyStateWithoutLayers } from "./session-slice";
+import { comparePinWithoutLayers, identifyStateWithoutLayers } from "./session-slice";
 import {
   DEFAULT_LAYER_STYLE,
   shouldUseTiledRendering,
@@ -58,7 +58,7 @@ import {
 import type { SliceCreator } from "./types";
 
 /**
- * The layer types {@link AppState.addTileLayer} accepts. Each renders through
+ * The layer types `AppState.addTileLayer` accepts. Each renders through
  * the raster tile path, which is why the layer's `source.type` is always
  * `"raster"`.
  */
@@ -335,6 +335,7 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
       selectedFeatureId: s.selectedLayerId === id ? null : s.selectedFeatureId,
       selectedFeatureIds: s.selectedLayerId === id ? [] : s.selectedFeatureIds,
       ...identifyStateWithoutLayers(s, new Set([id])),
+      comparePin: comparePinWithoutLayers(s, new Set([id])),
       ui: {
         ...s.ui,
         attributeTableDrafts: scrubAttributeTableDrafts(s.ui.attributeTableDrafts, id),
@@ -344,6 +345,8 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
           s.ui.selectByLocationLayerId === id ? null : s.ui.selectByLocationLayerId,
         loadEditorFeaturesLayerId:
           s.ui.loadEditorFeaturesLayerId === id ? null : s.ui.loadEditorFeaturesLayerId,
+        perFeatureExportLayerId:
+          s.ui.perFeatureExportLayerId === id ? null : s.ui.perFeatureExportLayerId,
       },
       isDirty: true,
     })),

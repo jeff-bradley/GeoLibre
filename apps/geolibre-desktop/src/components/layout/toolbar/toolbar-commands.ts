@@ -1,4 +1,4 @@
-import type { AppState } from "@geolibre/core";
+import { useAppStore, type AppState } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import type { GeoLibrePlugin } from "@geolibre/plugins";
 import type { TFunction } from "i18next";
@@ -19,6 +19,7 @@ import {
   FolderOpen,
   Globe,
   Grid2x2,
+  Images,
   Info,
   Keyboard,
   Layers,
@@ -162,6 +163,7 @@ export interface ToolbarCommandContext {
   setGeocodeOpen: AppState["setGeocodeOpen"];
   setModelBuilderOpen: AppState["setModelBuilderOpen"];
   setBatchToolsOpen: AppState["setBatchToolsOpen"];
+  setOgcProcessesOpen: AppState["setOgcProcessesOpen"];
   setSegmentationOpen: AppState["setSegmentationOpen"];
   setObjectDetectionOpen: AppState["setObjectDetectionOpen"];
   setSegmentEverythingOpen: AppState["setSegmentEverythingOpen"];
@@ -169,6 +171,7 @@ export interface ToolbarCommandContext {
   setVectorToolOpen: AppState["setVectorToolOpen"];
   setRasterToolOpen: AppState["setRasterToolOpen"];
   setStyleManagerOpen: AppState["setStyleManagerOpen"];
+  setPerFeatureExportOpen: AppState["setPerFeatureExportOpen"];
 }
 
 /**
@@ -234,6 +237,7 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
     setGeocodeOpen,
     setModelBuilderOpen,
     setBatchToolsOpen,
+    setOgcProcessesOpen,
     setSegmentationOpen,
     setObjectDetectionOpen,
     setSegmentEverythingOpen,
@@ -241,6 +245,7 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
     setVectorToolOpen,
     setRasterToolOpen,
     setStyleManagerOpen,
+    setPerFeatureExportOpen,
   } = context;
 
   // The command registry: the single source of truth shared by the command
@@ -323,6 +328,14 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       keywords: "export layers geojson zip archive batch all",
       icon: Archive,
       run: () => void projectFiles.handleExportGeojsonZip(),
+    },
+    {
+      id: "project.export-feature-images",
+      title: t("toolbar.command.projectExportFeatureImages"),
+      group: t("toolbar.commandGroup.project"),
+      keywords: "export feature images chips crops mask bbox ml training dataset zip",
+      icon: Images,
+      run: () => setPerFeatureExportOpen(true),
     },
     // Only when the deployment has a usable share host; a command that always
     // failed would be worse than an absent one.
@@ -540,6 +553,14 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       keywords: "batch bulk many layers repeat vector tool",
       icon: Layers,
       run: () => setBatchToolsOpen(true),
+    },
+    {
+      id: "proc.ogcProcesses",
+      title: t("toolbar.command.ogcProcesses"),
+      group: t("toolbar.commandGroup.processing"),
+      keywords: "ogc api processes remote execution jobs",
+      icon: Wrench,
+      run: () => setOgcProcessesOpen(true),
     },
     // The Mac App Store build omits AI Segmentation: it is sidecar-only (the
     // App Sandbox forbids the sidecar) and has no client-side fallback.
@@ -877,6 +898,23 @@ export function buildToolbarCommands(context: ToolbarCommandContext): Command[] 
       keywords: "color colour vision deficiency blindness simulate accessibility cvd",
       icon: EyeOff,
       run: () => useCvdPreviewStore.getState().setMode(null),
+    },
+    {
+      id: "view.offscreen-feature-arrows",
+      title: t("toolbar.command.toggleOffscreenFeatureArrows"),
+      group: t("toolbar.commandGroup.view"),
+      keywords: "offscreen off-screen arrows indicators selection edge features jump",
+      icon: Compass,
+      run: () => {
+        const { preferences, setPreferences } = useAppStore.getState();
+        setPreferences({
+          ...preferences,
+          map: {
+            ...preferences.map,
+            offscreenFeatureArrows: !preferences.map.offscreenFeatureArrows,
+          },
+        });
+      },
     },
     // Help
     {
