@@ -88,6 +88,8 @@ function extractHitachiBlobPath(url: string): string | null {
     }
   } else if (blobPath.startsWith(`s3://${HITACHI_BUCKET}/`)) {
     blobPath = blobPath.slice(`s3://${HITACHI_BUCKET}/`.length);
+  } else if (/^https?:\/\/(?:127\.0\.0\.1|localhost):8000\/(?:catalog|routing|parquet)\//i.test(blobPath)) {
+    blobPath = blobPath.replace(/^https?:\/\/(?:127\.0\.0\.1|localhost):8000\//i, "");
   } else if (blobPath.includes("storage.googleapis.com")) {
     try {
       const parsed = new URL(blobPath);

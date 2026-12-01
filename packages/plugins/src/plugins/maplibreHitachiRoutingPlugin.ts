@@ -7,6 +7,8 @@ import type { GeoLibreAppAPI, GeoLibrePlugin } from "../types";
 import { installHitachiCloudSigner } from "./gcs-protocol";
 import {
   findReachablePlantsForDatacenter,
+  isRoutingEngineReady,
+  listNearbySubstationsForDatacenter,
   routeBetweenSubstations,
   routePlantToDatacenter,
   searchDatacenters,
@@ -17,6 +19,7 @@ import {
   snapClickToNearestSubstation,
   type DatacenterSearchItem,
   type GridRoutingResult,
+  type NearbySubstationCandidate,
   type PlantSearchItem,
   type ReachablePlantsResult,
   type RouteCorridorSummary,
@@ -191,7 +194,117 @@ export function applyRouteRankFilter(
 }
 
 type RoutingMode = "plant-dc" | "find-plants" | "sub-sub";
-type PickTarget = "plant" | "dc" | "start-sub" | "end-sub" | null;
+type PickTarget = "plant" | "dc" | "start-sub" | "end-sub" | "route-plant-from-map" | null;
+
+const HOVER_SOURCE_ID = "__hitachi-routing-hover-src";
+const HOVER_LINE_LAYER_ID = "__hitachi-routing-hover-line";
+const HOVER_HALO_LAYER_ID = "__hitachi-routing-hover-halo";
+
+type RoutingHoverTarget =
+  | {
+      kind: "plant";
+      key: string;
+      lon: number;
+      lat: number;
+      dcLon?: number;
+      dcLat?: number;
+    }
+  | {
+      kind: "hop";
+      key: string;
+      lon: number;
+      lat: number;
+    };
+
+function updateMapHoverHighlight(api: GeoLibreAppAPI, target: RoutingHoverTarget | null): void {
+  const map = api.getMap?.() as any;
+  if (!map || typeof map.getSource !== "function") return;
+
+  const features: Array<Record<string, unknown>> = [];
+  if (target) {
+    if (
+      target.kind === "plant" &&
+      typeof target.dcLon === "number" &&
+      typeof target.dcLat === "number"
+    ) {
+      features.push({
+        type: "Feature",
+        properties: { role: "hover-spoke" },
+        geometry: {
+          type: "LineString",
+          coordinates: [
+            [target.dcLon, target.dcLat],
+            [target.lon, target.lat],
+          ],
+        },
+      });
+    }
+    features.push({
+      type: "Feature",
+      properties: { role: "hover-point" },
+      geometry: {
+        type: "Point",
+        coordinates: [target.lon, target.lat],
+      },
+    });
+  }
+
+  const fc = { type: "FeatureCollection", features };
+
+  try {
+    let src = map.getSource(HOVER_SOURCE_ID);
+    if (!src) {
+      if (!target) return;
+      if (typeof map.addSource !== "function" || typeof map.addLayer !== "function") return;
+      map.addSource(HOVER_SOURCE_ID, { type: "geojson", data: fc });
+      map.addLayer({
+        id: HOVER_LINE_LAYER_ID,
+        type: "line",
+        source: HOVER_SOURCE_ID,
+        filter: ["==", ["geometry-type"], "LineString"],
+        paint: {
+          "line-color": "#06b6d4",
+          "line-width": 4,
+          "line-opacity": 0.95,
+        },
+      });
+      map.addLayer({
+        id: HOVER_HALO_LAYER_ID,
+        type: "circle",
+        source: HOVER_SOURCE_ID,
+        filter: ["==", ["geometry-type"], "Point"],
+        paint: {
+          "circle-radius": 14,
+          "circle-color": "rgba(250, 204, 21, 0.30)",
+          "circle-stroke-color": "#facc15",
+          "circle-stroke-width": 3.5,
+        },
+      });
+      return;
+    }
+    if (typeof src.setData === "function") {
+      src.setData(fc);
+    }
+  } catch {
+    // Ignore transient style-reload errors
+  }
+}
+
+function clearMapHoverOverlay(api: GeoLibreAppAPI): void {
+  const map = api.getMap?.() as any;
+  if (!map) return;
+  try {
+    if (typeof map.getLayer === "function" && typeof map.removeLayer === "function") {
+      if (map.getLayer(HOVER_HALO_LAYER_ID)) map.removeLayer(HOVER_HALO_LAYER_ID);
+      if (map.getLayer(HOVER_LINE_LAYER_ID)) map.removeLayer(HOVER_LINE_LAYER_ID);
+    }
+    if (typeof map.getSource === "function" && typeof map.removeSource === "function") {
+      if (map.getSource(HOVER_SOURCE_ID)) map.removeSource(HOVER_SOURCE_ID);
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
 
 let mountedRouteSwitcherMap: unknown = null;
 let mountedRouteSwitcherCleanup: (() => void) | null = null;
@@ -669,10 +782,10 @@ export function publishReachablePlantsToMap(
     },
   );
   store.setLayerStyle(spiderId, {
-    strokeColor: "#0891b2",
-    strokeWidth: 1.75,
-    strokeOpacity: 0.5,
-    strokeDash: [3, 3],
+    strokeColor: "#4f46e5",
+    strokeWidth: 2.5,
+    strokeOpacity: 0.85,
+    strokeDash: [6, 4],
   });
   createdIds.push(spiderId);
 
@@ -794,6 +907,51 @@ let unregisterRoutingAssistantTools: (() => void) | null = null;
 let unregisterRoutingGuidance: (() => void) | null = null;
 let unregisterRoutingPanel: (() => void) | null = null;
 
+type ExternalRoutingSyncPayload =
+  | {
+      kind: "plant-dc";
+      plant: PlantSearchItem;
+      dc: DatacenterSearchItem;
+      result: GridRoutingResult;
+      k?: number;
+      minKv?: number;
+      includeProposed?: boolean;
+      fallbackDcMiles?: number;
+    }
+  | {
+      kind: "find-plants";
+      dc: DatacenterSearchItem;
+      result: ReachablePlantsResult;
+      maxMiles?: number;
+      minPlantMw?: number;
+      minKv?: number;
+      includeProposed?: boolean;
+      fallbackDcMiles?: number;
+    }
+  | {
+      kind: "sub-sub";
+      startSub: SubstationSearchItem;
+      endSub: SubstationSearchItem;
+      result: GridRoutingResult;
+      k?: number;
+      minKv?: number;
+      includeProposed?: boolean;
+    };
+
+let pendingExternalSync: ExternalRoutingSyncPayload | null = null;
+let activePanelSyncListener: ((payload: ExternalRoutingSyncPayload) => void) | null = null;
+
+function dispatchExternalRoutingSync(
+  api: GeoLibreAppAPI,
+  payload: ExternalRoutingSyncPayload,
+): void {
+  pendingExternalSync = payload;
+  if (activePanelSyncListener) {
+    activePanelSyncListener(payload);
+  }
+  api.openRightPanel?.(HITACHI_ROUTING_PLUGIN_ID);
+}
+
 function registerHitachiRoutingAssistantTools(api: GeoLibreAppAPI): () => void {
   const disposers: Array<() => void> = [];
   try {
@@ -807,11 +965,27 @@ function registerHitachiRoutingAssistantTools(api: GeoLibreAppAPI): () => void {
           properties: {
             plant: {
               type: "string",
-              description: "Power plant name or integer plant_id (e.g. 'Tenaska Frontier' or '2107').",
+              description: "Power plant name or integer plant_id (e.g. 'Tenaska Frontier' or '2107'). Optional if plantLon and plantLat are provided.",
+            },
+            plantLon: {
+              type: "number",
+              description: "Optional longitude of a map point to snap to the nearest power plant.",
+            },
+            plantLat: {
+              type: "number",
+              description: "Optional latitude of a map point to snap to the nearest power plant.",
             },
             datacenter: {
               type: "string",
-              description: "Data center name or integer datacenterid (e.g. 'Delta Forge 1' or 'Project Dorothy').",
+              description: "Data center name or integer datacenterid (e.g. 'Delta Forge 1' or 'Project Dorothy'). Optional if datacenterLon and datacenterLat are provided.",
+            },
+            datacenterLon: {
+              type: "number",
+              description: "Optional longitude of a map point to snap to the nearest data center.",
+            },
+            datacenterLat: {
+              type: "number",
+              description: "Optional latitude of a map point to snap to the nearest data center.",
             },
             k: {
               type: "number",
@@ -829,35 +1003,79 @@ function registerHitachiRoutingAssistantTools(api: GeoLibreAppAPI): () => void {
               type: "number",
               description: "Fallback search radius in miles when the datacenter has no verified substation link (default 10).",
             },
+            overrideDcSubNodeId: {
+              type: "number",
+              description: "Optional specific substation sub_node_id to force as the Data Center's grid entry substation instead of auto-snapping.",
+            },
+            replacePrevious: {
+              type: "boolean",
+              description: "Whether to remove previous routing layers before adding this route (default true). Set to false to keep previous routes/spider lines on the map for side-by-side comparison.",
+            },
           },
-          required: ["plant", "datacenter"],
+          required: [],
         },
         callback: async (rawInput: unknown) => {
           const input = (rawInput ?? {}) as {
-            plant: string;
-            datacenter: string;
+            plant?: string;
+            plantLon?: number;
+            plantLat?: number;
+            datacenter?: string;
+            datacenterLon?: number;
+            datacenterLat?: number;
             k?: number;
             minKv?: number;
             includeProposed?: boolean;
             fallbackDcMiles?: number;
+            overrideDcSubNodeId?: number;
+            replacePrevious?: boolean;
           };
-          const plants = await searchPowerPlants(String(input.plant), 5);
-          if (plants.length === 0) {
-            throw new Error(`No power plant found matching "${input.plant}".`);
+          let plantItem: PlantSearchItem | null = null;
+          if (input.plant != null && String(input.plant).trim() !== "") {
+            const plants = await searchPowerPlants(String(input.plant), 5);
+            plantItem = plants[0] ?? null;
           }
-          const dcs = await searchDatacenters(String(input.datacenter), 5);
-          if (dcs.length === 0) {
-            throw new Error(`No data center found matching "${input.datacenter}".`);
+          if (!plantItem && typeof input.plantLon === "number" && typeof input.plantLat === "number") {
+            plantItem = await snapClickToNearestPlant(input.plantLon, input.plantLat, 25);
           }
+          if (!plantItem) {
+            throw new Error(`No power plant found matching "${input.plant ?? `${input.plantLat},${input.plantLon}`}".`);
+          }
+          let dcItem: DatacenterSearchItem | null = null;
+          if (input.datacenter != null && String(input.datacenter).trim() !== "") {
+            const dcs = await searchDatacenters(String(input.datacenter), 5);
+            dcItem = dcs[0] ?? null;
+          }
+          if (!dcItem && typeof input.datacenterLon === "number" && typeof input.datacenterLat === "number") {
+            dcItem = await snapClickToNearestDatacenter(input.datacenterLon, input.datacenterLat, 25);
+          }
+          if (!dcItem) {
+            throw new Error(`No data center found matching "${input.datacenter ?? `${input.datacenterLat},${input.datacenterLon}`}".`);
+          }
+          const kVal = input.k ?? 1;
+          const minKvVal = input.minKv ?? 0;
+          const includePropVal = input.includeProposed ?? false;
+          const fallbackVal = input.fallbackDcMiles ?? 10;
+          const replacePrev = input.replacePrevious ?? true;
           const result = await routePlantToDatacenter({
-            plantId: plants[0]!.plantId,
-            datacenterId: dcs[0]!.datacenterId,
-            k: input.k ?? 1,
-            minKv: input.minKv ?? 0,
-            includeProposed: input.includeProposed ?? false,
-            fallbackDcMiles: input.fallbackDcMiles ?? 10,
+            plantId: plantItem.plantId,
+            datacenterId: dcItem.datacenterId,
+            k: kVal,
+            minKv: minKvVal,
+            includeProposed: includePropVal,
+            fallbackDcMiles: fallbackVal,
+            overrideDcSubNodeId: input.overrideDcSubNodeId ?? null,
           });
-          publishRoutingLayersToMap(api, result, true);
+          publishRoutingLayersToMap(api, result, replacePrev);
+          dispatchExternalRoutingSync(api, {
+            kind: "plant-dc",
+            plant: plantItem,
+            dc: dcItem,
+            result,
+            k: kVal,
+            minKv: minKvVal,
+            includeProposed: includePropVal,
+            fallbackDcMiles: fallbackVal,
+          });
           return {
             ok: true,
             plant: result.originLabel,
@@ -887,7 +1105,15 @@ function registerHitachiRoutingAssistantTools(api: GeoLibreAppAPI): () => void {
           properties: {
             datacenter: {
               type: "string",
-              description: "Data center name or integer datacenterid (e.g. 'Project Dorothy' or '3137877').",
+              description: "Data center name or integer datacenterid (e.g. 'Project Dorothy' or '3137877'). Optional if lon and lat are provided.",
+            },
+            lon: {
+              type: "number",
+              description: "Optional longitude of a map point to snap to the nearest data center.",
+            },
+            lat: {
+              type: "number",
+              description: "Optional latitude of a map point to snap to the nearest data center.",
             },
             maxMiles: {
               type: "number",
@@ -909,31 +1135,73 @@ function registerHitachiRoutingAssistantTools(api: GeoLibreAppAPI): () => void {
               type: "number",
               description: "Fallback substation snap radius in miles if unverified (default 10).",
             },
+            overrideDcSubNodeId: {
+              type: "number",
+              description: "Optional specific substation sub_node_id to force as the Data Center's grid entry substation instead of auto-snapping.",
+            },
+            limit: {
+              type: "number",
+              description: "Maximum number of reachable power plants to return (1 to 50, default 25).",
+            },
+            replacePrevious: {
+              type: "boolean",
+              description: "Whether to remove previous routing layers before adding these results (default true). Set to false to keep existing routes or spider maps visible simultaneously.",
+            },
           },
-          required: ["datacenter"],
+          required: [],
         },
         callback: async (rawInput: unknown) => {
           const input = (rawInput ?? {}) as {
-            datacenter: string;
+            datacenter?: string;
+            lon?: number;
+            lat?: number;
             maxMiles?: number;
             minPlantMw?: number;
             minKv?: number;
             includeProposed?: boolean;
             fallbackDcMiles?: number;
+            overrideDcSubNodeId?: number;
+            limit?: number;
+            replacePrevious?: boolean;
           };
-          const dcs = await searchDatacenters(String(input.datacenter), 5);
-          if (dcs.length === 0) {
-            throw new Error(`No data center found matching "${input.datacenter}".`);
+          let dcItem: DatacenterSearchItem | null = null;
+          if (input.datacenter != null && String(input.datacenter).trim() !== "") {
+            const dcs = await searchDatacenters(String(input.datacenter), 5);
+            dcItem = dcs[0] ?? null;
           }
+          if (!dcItem && typeof input.lon === "number" && typeof input.lat === "number") {
+            dcItem = await snapClickToNearestDatacenter(input.lon, input.lat, 25);
+          }
+          if (!dcItem) {
+            throw new Error(`No data center found matching "${input.datacenter ?? `${input.lat},${input.lon}`}".`);
+          }
+          const maxMilesVal = input.maxMiles ?? 75;
+          const minPlantMwVal = input.minPlantMw ?? 50;
+          const minKvVal = input.minKv ?? 115;
+          const includePropVal = input.includeProposed ?? false;
+          const fallbackVal = input.fallbackDcMiles ?? 10;
+          const replacePrev = input.replacePrevious ?? true;
           const result = await findReachablePlantsForDatacenter({
-            datacenterId: dcs[0]!.datacenterId,
-            maxMiles: input.maxMiles ?? 75,
-            minPlantMw: input.minPlantMw ?? 50,
-            minKv: input.minKv ?? 115,
-            includeProposed: input.includeProposed ?? false,
-            fallbackDcMiles: input.fallbackDcMiles ?? 10,
+            datacenterId: dcItem.datacenterId,
+            maxMiles: maxMilesVal,
+            minPlantMw: minPlantMwVal,
+            minKv: minKvVal,
+            includeProposed: includePropVal,
+            fallbackDcMiles: fallbackVal,
+            overrideDcSubNodeId: input.overrideDcSubNodeId ?? null,
+            limit: input.limit ?? 25,
           });
-          publishReachablePlantsToMap(api, result, true);
+          publishReachablePlantsToMap(api, result, replacePrev);
+          dispatchExternalRoutingSync(api, {
+            kind: "find-plants",
+            dc: dcItem,
+            result,
+            maxMiles: maxMilesVal,
+            minPlantMw: minPlantMwVal,
+            minKv: minKvVal,
+            includeProposed: includePropVal,
+            fallbackDcMiles: fallbackVal,
+          });
           return {
             ok: true,
             datacenter: result.datacenterName,
@@ -974,6 +1242,10 @@ function registerHitachiRoutingAssistantTools(api: GeoLibreAppAPI): () => void {
               type: "boolean",
               description: "Include proposed lines/substations (default false).",
             },
+            replacePrevious: {
+              type: "boolean",
+              description: "Whether to remove previous routing layers before adding this route (default true). Set to false to keep multiple routes on the map simultaneously.",
+            },
           },
           required: ["startSubstation", "endSubstation"],
         },
@@ -984,6 +1256,7 @@ function registerHitachiRoutingAssistantTools(api: GeoLibreAppAPI): () => void {
             k?: number;
             minKv?: number;
             includeProposed?: boolean;
+            replacePrevious?: boolean;
           };
           const s1 = await searchSubstations(String(input.startSubstation), 5);
           if (s1.length === 0) {
@@ -993,14 +1266,27 @@ function registerHitachiRoutingAssistantTools(api: GeoLibreAppAPI): () => void {
           if (s2.length === 0) {
             throw new Error(`No substation found matching "${input.endSubstation}".`);
           }
+          const kVal = input.k ?? 1;
+          const minKvVal = input.minKv ?? 0;
+          const includePropVal = input.includeProposed ?? false;
+          const replacePrev = input.replacePrevious ?? true;
           const result = await routeBetweenSubstations({
             startSubNodeId: s1[0]!.subNodeId,
             endSubNodeId: s2[0]!.subNodeId,
-            k: input.k ?? 1,
-            minKv: input.minKv ?? 0,
-            includeProposed: input.includeProposed ?? false,
+            k: kVal,
+            minKv: minKvVal,
+            includeProposed: includePropVal,
           });
-          publishRoutingLayersToMap(api, result, true);
+          publishRoutingLayersToMap(api, result, replacePrev);
+          dispatchExternalRoutingSync(api, {
+            kind: "sub-sub",
+            startSub: s1[0]!,
+            endSub: s2[0]!,
+            result,
+            k: kVal,
+            minKv: minKvVal,
+            includeProposed: includePropVal,
+          });
           return {
             ok: true,
             startSubstation: result.originLabel,
@@ -1025,6 +1311,8 @@ function registerHitachiRoutingAssistantTools(api: GeoLibreAppAPI): () => void {
         "- Call `route_plant_to_datacenter` when the user asks to route transmission lines between a Power Plant and a Data Center.",
         "- Call `find_plants_for_datacenter` when the user asks which power plants can supply or reach a Data Center along the transmission grid.",
         "- Call `route_substations` when the user asks to trace transmission paths between two substations.",
+        "- All three tools support `replacePrevious` (default `true`). Pass `replacePrevious: false` whenever you run multiple routes or want to keep prior routing/spider layers on the map side-by-side (e.g., comparing several plants to a Data Center, or routing after `find_plants_for_datacenter`).",
+        "- `route_plant_to_datacenter` and `find_plants_for_datacenter` also accept map coordinates (`lon`/`lat`, `plantLon`/`plantLat`, `datacenterLon`/`datacenterLat`) and `overrideDcSubNodeId`.",
       ].join("\n"),
       HITACHI_ROUTING_PLUGIN_ID,
     );
@@ -1058,6 +1346,10 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
     let mode: RoutingMode = "plant-dc";
     let selectedPlant: PlantSearchItem | null = null;
     let selectedDc: DatacenterSearchItem | null = null;
+    let overrideDcSubNodeId: number | null = null;
+    let dcSubCandidates: NearbySubstationCandidate[] = [];
+    let dcSubCandidatesKey = "";
+    let dcSubCandidatesLoading = false;
     let selectedStartSub: SubstationSearchItem | null = null;
     let selectedEndSub: SubstationSearchItem | null = null;
 
@@ -1070,14 +1362,63 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
     let replacePrevious = true;
 
     let activePickTarget: PickTarget = null;
+    let pickingBusyTarget: PickTarget = null;
     let busyMessage: string | null = null;
     let errorMessage: string | null = null;
-    let lastRouteResult: GridRoutingResult | null = null;
-    let selectedRouteRank = 1;
-    let lastReachableResult: ReachablePlantsResult | null = null;
+    // Keep each tab's results attached to its own tab so switching between
+    // Find Plants, Plant <-> DC, and Sub <-> Sub preserves prior results.
+    let plantDcRouteResult: GridRoutingResult | null = null;
+    let plantDcSelectedRank = 1;
+    let reachablePlantsResult: ReachablePlantsResult | null = null;
+    let subSubRouteResult: GridRoutingResult | null = null;
+    let subSubSelectedRank = 1;
 
     let mapClickCleanup: (() => void) | null = null;
     let rerenderPanel: (() => void) | null = null;
+
+    const applyExternalSync = (payload: ExternalRoutingSyncPayload) => {
+      errorMessage = null;
+      busyMessage = null;
+      if (payload.kind === "find-plants") {
+        mode = "find-plants";
+        selectedDc = payload.dc;
+        overrideDcSubNodeId = null;
+        dcSubCandidatesKey = "";
+        if (payload.maxMiles != null) maxSearchMiles = payload.maxMiles;
+        if (payload.minPlantMw != null) minPlantMw = payload.minPlantMw;
+        if (payload.minKv != null) minKv = payload.minKv;
+        if (payload.includeProposed != null) includeProposed = payload.includeProposed;
+        if (payload.fallbackDcMiles != null) fallbackDcMiles = payload.fallbackDcMiles;
+        reachablePlantsResult = payload.result;
+      } else if (payload.kind === "plant-dc") {
+        mode = "plant-dc";
+        selectedPlant = payload.plant;
+        selectedDc = payload.dc;
+        overrideDcSubNodeId = null;
+        dcSubCandidatesKey = "";
+        if (payload.k != null) kRoutes = payload.k;
+        if (payload.minKv != null) minKv = payload.minKv;
+        if (payload.includeProposed != null) includeProposed = payload.includeProposed;
+        if (payload.fallbackDcMiles != null) fallbackDcMiles = payload.fallbackDcMiles;
+        plantDcRouteResult = payload.result;
+        plantDcSelectedRank = payload.result.routes[0]?.routeRank ?? 1;
+      } else if (payload.kind === "sub-sub") {
+        mode = "sub-sub";
+        selectedStartSub = payload.startSub;
+        selectedEndSub = payload.endSub;
+        if (payload.k != null) kRoutes = payload.k;
+        if (payload.minKv != null) minKv = payload.minKv;
+        if (payload.includeProposed != null) includeProposed = payload.includeProposed;
+        subSubRouteResult = payload.result;
+        subSubSelectedRank = payload.result.routes[0]?.routeRank ?? 1;
+      }
+      rerenderPanel?.();
+    };
+
+    activePanelSyncListener = applyExternalSync;
+    if (pendingExternalSync) {
+      applyExternalSync(pendingExternalSync);
+    }
 
     const disarmMapPicker = () => {
       activePickTarget = null;
@@ -1118,10 +1459,18 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
         if (!Number.isFinite(lng) || !Number.isFinite(lat)) return;
         const currentTarget = activePickTarget;
         disarmMapPicker();
+        pickingBusyTarget = currentTarget;
         errorMessage = null;
-        busyMessage = "Snapping map click to nearest grid asset…";
+        busyMessage = isRoutingEngineReady()
+          ? "Snapping map click to nearest grid asset…"
+          : "Loading DuckDB-WASM routing engine & snapping click…";
+        const clickCanvas = map?.getCanvas?.();
+        if (clickCanvas?.style) {
+          clickCanvas.style.cursor = "wait";
+        }
         rerenderPanel?.();
 
+        let handoffToRunAction = false;
         try {
           // Check rendered feature IDs at the click pixel first if a catalog layer is visible
           let hitProps: Record<string, unknown> | null = null;
@@ -1134,7 +1483,7 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
             const hits = map.queryRenderedFeatures(bbox) || [];
             for (const h of hits) {
               const p = h?.properties || {};
-              if (currentTarget === "plant" && p.plant_id != null) {
+              if ((currentTarget === "plant" || currentTarget === "route-plant-from-map") && p.plant_id != null) {
                 hitProps = p;
                 break;
               }
@@ -1152,7 +1501,7 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
             }
           }
 
-          if (currentTarget === "plant") {
+          if (currentTarget === "plant" || currentTarget === "route-plant-from-map") {
             if (hitProps?.plant_id != null) {
               const found = await searchPowerPlants(String(hitProps.plant_id), 1);
               selectedPlant = found[0] ?? (await snapClickToNearestPlant(lng, lat, 25));
@@ -1161,6 +1510,15 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
             }
             if (!selectedPlant) {
               errorMessage = "No power plant found within 25 miles of that click.";
+            } else if (currentTarget === "route-plant-from-map" && selectedDc) {
+              handoffToRunAction = true;
+              pickingBusyTarget = null;
+              busyMessage = null;
+              const doneCanvas = map?.getCanvas?.();
+              if (doneCanvas?.style) doneCanvas.style.cursor = "";
+              mode = "plant-dc";
+              void runAction();
+              return;
             }
           } else if (currentTarget === "dc") {
             if (hitProps?.datacenterid != null) {
@@ -1171,6 +1529,9 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
             }
             if (!selectedDc) {
               errorMessage = "No data center found within 25 miles of that click.";
+            } else {
+              overrideDcSubNodeId = null;
+              dcSubCandidatesKey = "";
             }
           } else if (currentTarget === "start-sub" || currentTarget === "end-sub") {
             const subId = hitProps?.sub_node_id ?? hitProps?.substation_id ?? hitProps?.entity_id;
@@ -1193,8 +1554,15 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
         } catch (err) {
           errorMessage = err instanceof Error ? err.message : String(err);
         } finally {
-          busyMessage = null;
-          rerenderPanel?.();
+          if (!handoffToRunAction) {
+            pickingBusyTarget = null;
+            busyMessage = null;
+            const doneCanvas = map?.getCanvas?.();
+            if (doneCanvas?.style && !activePickTarget) {
+              doneCanvas.style.cursor = "";
+            }
+            rerenderPanel?.();
+          }
         }
       };
 
@@ -1207,6 +1575,49 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
         }
       };
       rerenderPanel?.();
+    };
+
+    const refreshDcSubCandidatesIfNeeded = () => {
+      if (!selectedDc || selectedDc.verifiedSubNodeId != null) {
+        if (dcSubCandidates.length > 0 || overrideDcSubNodeId != null || dcSubCandidatesKey !== "") {
+          dcSubCandidates = [];
+          overrideDcSubNodeId = null;
+          dcSubCandidatesKey = "";
+          dcSubCandidatesLoading = false;
+        }
+        return;
+      }
+      const nextKey = `${selectedDc.datacenterId}:${minKv}:${includeProposed}:${fallbackDcMiles}`;
+      if (nextKey === dcSubCandidatesKey) return;
+      dcSubCandidatesKey = nextKey;
+      dcSubCandidatesLoading = true;
+      const targetDcId = selectedDc.datacenterId;
+      void listNearbySubstationsForDatacenter(
+        targetDcId,
+        minKv,
+        includeProposed,
+        fallbackDcMiles,
+        12,
+      )
+        .then((items) => {
+          if (dcSubCandidatesKey !== nextKey) return;
+          dcSubCandidates = items;
+          if (
+            overrideDcSubNodeId != null &&
+            !items.some((c) => c.subNodeId === overrideDcSubNodeId)
+          ) {
+            overrideDcSubNodeId = null;
+          }
+        })
+        .catch(() => {
+          if (dcSubCandidatesKey !== nextKey) return;
+          dcSubCandidates = [];
+        })
+        .finally(() => {
+          if (dcSubCandidatesKey !== nextKey) return;
+          dcSubCandidatesLoading = false;
+          rerenderPanel?.();
+        });
     };
 
     const runAction = async () => {
@@ -1228,10 +1639,10 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
             minKv,
             includeProposed,
             fallbackDcMiles,
+            overrideDcSubNodeId,
           });
-          lastRouteResult = res;
-          selectedRouteRank = res.routes[0]?.routeRank ?? 1;
-          lastReachableResult = null;
+          plantDcRouteResult = res;
+          plantDcSelectedRank = res.routes[0]?.routeRank ?? 1;
           publishRoutingLayersToMap(api, res, replacePrevious);
         } else if (mode === "find-plants") {
           if (!selectedDc) {
@@ -1248,10 +1659,10 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
             minKv,
             includeProposed,
             fallbackDcMiles,
+            overrideDcSubNodeId,
             limit: 25,
           });
-          lastReachableResult = res;
-          lastRouteResult = null;
+          reachablePlantsResult = res;
           publishReachablePlantsToMap(api, res, replacePrevious);
         } else {
           if (!selectedStartSub || !selectedEndSub) {
@@ -1268,9 +1679,8 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
             minKv,
             includeProposed,
           });
-          lastRouteResult = res;
-          selectedRouteRank = res.routes[0]?.routeRank ?? 1;
-          lastReachableResult = null;
+          subSubRouteResult = res;
+          subSubSelectedRank = res.routes[0]?.routeRank ?? 1;
           publishRoutingLayersToMap(api, res, replacePrevious);
         }
       } catch (err) {
@@ -1291,6 +1701,43 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
         render(container: HTMLElement) {
         container.style.cssText =
           "display:flex;flex-direction:column;height:100%;overflow:hidden;font-family:inherit;color:hsl(var(--foreground));background:hsl(var(--background));";
+
+        let activeHoverTarget: RoutingHoverTarget | null = null;
+        const plantRowEls = new Map<string, HTMLElement>();
+        const hopRowEls = new Map<string, HTMLElement>();
+
+        const applyRowHighlightStyles = (scrollIntoView = false) => {
+          for (const [key, el] of plantRowEls.entries()) {
+            const isHovered = activeHoverTarget?.kind === "plant" && activeHoverTarget.key === key;
+            el.style.borderColor = isHovered ? "#06b6d4" : "hsl(var(--border)/0.7)";
+            el.style.background = isHovered ? "rgba(6,182,212,0.16)" : "hsl(var(--background))";
+            el.style.boxShadow = isHovered ? "0 0 0 1px #06b6d4" : "none";
+            if (isHovered && scrollIntoView) {
+              el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+            }
+          }
+          for (const [key, el] of hopRowEls.entries()) {
+            const isHovered = activeHoverTarget?.kind === "hop" && activeHoverTarget.key === key;
+            el.style.borderColor = isHovered ? "#06b6d4" : "hsl(var(--border)/0.6)";
+            el.style.background = isHovered ? "rgba(6,182,212,0.16)" : "hsl(var(--background))";
+            el.style.boxShadow = isHovered ? "0 0 0 1px #06b6d4" : "none";
+            if (isHovered && scrollIntoView) {
+              el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+            }
+          }
+        };
+
+        const setHoverTarget = (
+          next: RoutingHoverTarget | null,
+          opts?: { fromMap?: boolean },
+        ) => {
+          const same =
+            activeHoverTarget?.kind === next?.kind && activeHoverTarget?.key === next?.key;
+          if (same) return;
+          activeHoverTarget = next;
+          applyRowHighlightStyles(Boolean(opts?.fromMap));
+          updateMapHoverHighlight(api, next);
+        };
 
         const buildSearchBox = <T>(opts: {
           label: string;
@@ -1316,16 +1763,37 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
           const pickBtn = document.createElement("button");
           pickBtn.type = "button";
           const isArmed = activePickTarget === opts.pickTarget;
-          pickBtn.textContent = isArmed ? "✕ Cancel Map Click" : "🎯 Pick on Map";
+          const isPickLoading = pickingBusyTarget === opts.pickTarget;
+          pickBtn.disabled = isPickLoading;
+          pickBtn.textContent = isPickLoading
+            ? "⏳ Loading…"
+            : isArmed
+              ? "✕ Cancel Map Click"
+              : "🎯 Pick on Map";
           pickBtn.style.cssText =
-            "padding:2px 8px;border-radius:6px;font-size:11px;font-weight:500;cursor:pointer;border:1px solid " +
-            (isArmed
-              ? "#06b6d4;background:#06b6d4;color:#0f172a;"
-              : "hsl(var(--border));background:hsl(var(--muted)/0.4);color:hsl(var(--foreground));");
+            "padding:2px 8px;border-radius:6px;font-size:11px;font-weight:500;cursor:" +
+            (isPickLoading ? "wait" : "pointer") +
+            ";border:1px solid " +
+            (isPickLoading
+              ? "#f59e0b;background:rgba(245,158,11,0.16);color:#f59e0b;"
+              : isArmed
+                ? "#06b6d4;background:#06b6d4;color:#0f172a;"
+                : "hsl(var(--border));background:hsl(var(--muted)/0.4);color:hsl(var(--foreground));");
           pickBtn.addEventListener("click", () => armMapPicker(opts.pickTarget));
 
           headerRow.append(lbl, pickBtn);
           wrap.appendChild(headerRow);
+
+          if (isPickLoading) {
+            const waitPill = document.createElement("div");
+            waitPill.style.cssText =
+              "display:flex;align-items:center;gap:6px;padding:8px 10px;border-radius:7px;border:1px solid rgba(245,158,11,0.55);background:rgba(245,158,11,0.12);font-size:11.5px;font-weight:500;color:#d97706;";
+            waitPill.textContent = isRoutingEngineReady()
+              ? "⏳ Snapping map click to nearest asset…"
+              : "⏳ Loading DuckDB-WASM routing engine & snapping…";
+            wrap.appendChild(waitPill);
+            return wrap;
+          }
 
           if (opts.selectedText) {
             const pill = document.createElement("div");
@@ -1379,9 +1847,14 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
           let debounceTimer: ReturnType<typeof setTimeout> | null = null;
           const triggerSearch = (q: string) => {
             if (debounceTimer) clearTimeout(debounceTimer);
+            const warm = isRoutingEngineReady();
+            dropdown.style.display = "flex";
+            dropdown.innerHTML = `<div style="padding:8px 10px;font-size:11.5px;color:${warm ? "hsl(var(--muted-foreground))" : "#d97706"};font-weight:${warm ? "400" : "500"};">${
+              warm
+                ? "⏳ Searching DuckDB…"
+                : "⏳ Loading DuckDB-WASM routing engine & searching…"
+            }</div>`;
             debounceTimer = setTimeout(async () => {
-              dropdown.style.display = "flex";
-              dropdown.innerHTML = `<div style="padding:8px 10px;font-size:11.5px;color:hsl(var(--muted-foreground));">Searching DuckDB…</div>`;
               try {
                 const items = await opts.onSearch(q);
                 dropdown.replaceChildren();
@@ -1452,6 +1925,7 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
                 : "transparent;background:transparent;color:hsl(var(--muted-foreground));");
             btn.addEventListener("click", () => {
               disarmMapPicker();
+              setHoverTarget(null);
               mode = mTab.id;
               errorMessage = null;
               render();
@@ -1465,6 +1939,14 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
           body.style.cssText =
             "flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:12px;";
 
+          if (busyMessage) {
+            const topBusy = document.createElement("div");
+            topBusy.style.cssText =
+              "padding:8px 10px;border-radius:7px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.5);font-size:11.5px;font-weight:500;color:#d97706;";
+            topBusy.textContent = `⏳ ${busyMessage}`;
+            body.appendChild(topBusy);
+          }
+
           if (activePickTarget) {
             const banner = document.createElement("div");
             banner.style.cssText =
@@ -1475,9 +1957,55 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
                 : activePickTarget === "dc"
                   ? "Data Center"
                   : "Substation";
-            banner.textContent = `🎯 Click anywhere near a ${targetName} on the map…`;
+            banner.textContent =
+              activePickTarget === "route-plant-from-map"
+                ? `🎯 Click any Power Plant on the map to route it directly to ${selectedDc?.datacenterName ?? "this Data Center"}…`
+                : `🎯 Click anywhere near a ${targetName} on the map…`;
             body.appendChild(banner);
           }
+
+          const buildUnverifiedDcSubPicker = (): HTMLElement | null => {
+            if (!selectedDc || selectedDc.verifiedSubNodeId != null) return null;
+            refreshDcSubCandidatesIfNeeded();
+            const box = document.createElement("div");
+            box.style.cssText =
+              "display:flex;flex-direction:column;gap:4px;padding:7px 9px;border-radius:7px;border:1px solid hsl(var(--border));background:hsl(var(--muted)/0.25);";
+            const lbl = document.createElement("label");
+            lbl.style.cssText =
+              "font-size:10.5px;font-weight:600;color:hsl(var(--muted-foreground));display:flex;align-items:center;justify-content:space-between;";
+            lbl.textContent = dcSubCandidatesLoading
+              ? "Entry Substation (loading nearby…)"
+              : `Entry Substation (${dcSubCandidates.length} nearby within ${fallbackDcMiles} mi)`;
+            const sel = document.createElement("select");
+            sel.title = `Automatically connects at the closest eligible substation within ${fallbackDcMiles} mi (falls back to the next nearest if the closest is disconnected). Or choose a specific substation below.`;
+            sel.style.cssText =
+              "padding:5px 6px;border-radius:6px;border:1px solid hsl(var(--border));background:hsl(var(--background));color:hsl(var(--foreground));font-size:11.5px;";
+
+            const autoOpt = document.createElement("option");
+            autoOpt.value = "";
+            autoOpt.textContent = "⚡ Auto (nearest connected — or choose below)";
+            if (overrideDcSubNodeId == null) autoOpt.selected = true;
+            sel.appendChild(autoOpt);
+
+            for (const c of dcSubCandidates) {
+              const opt = document.createElement("option");
+              opt.value = String(c.subNodeId);
+              const kvStr = c.maxVoltageKv > 0 ? `${c.maxVoltageKv} kV` : "? kV";
+              const ownerStr =
+                c.owner && c.owner !== "Undetermined Company" ? ` · ${c.owner.slice(0, 22)}` : "";
+              const propStr = c.assetStatus && c.assetStatus !== "IN_SERVICE" ? " [Proposed]" : "";
+              opt.textContent = `${c.name} (${kvStr} · ${c.distanceMiles} mi${ownerStr}${propStr})`;
+              if (overrideDcSubNodeId === c.subNodeId) opt.selected = true;
+              sel.appendChild(opt);
+            }
+
+            sel.addEventListener("change", () => {
+              overrideDcSubNodeId = sel.value ? Number(sel.value) : null;
+              render();
+            });
+            box.append(lbl, sel);
+            return box;
+          };
 
           // Endpoint Inputs by Mode
           if (mode === "plant-dc") {
@@ -1506,6 +2034,11 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
               }),
             );
 
+            const selectedOverrideCandidate =
+              overrideDcSubNodeId != null
+                ? dcSubCandidates.find((c) => c.subNodeId === overrideDcSubNodeId) ?? null
+                : null;
+
             body.appendChild(
               buildSearchBox<DatacenterSearchItem>({
                 label: "Destination Data Center",
@@ -1519,10 +2052,15 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
                         text: `✓ Verified Link: ${selectedDc.verifiedSubstationName || "Substation"}`,
                         tone: "ok",
                       }
-                    : {
-                        text: `⚡ Unverified — will snap within ${fallbackDcMiles} mi`,
-                        tone: "warn",
-                      }
+                    : selectedOverrideCandidate
+                      ? {
+                          text: `🎯 Selected Sub: ${selectedOverrideCandidate.name} (${selectedOverrideCandidate.maxVoltageKv} kV · ${selectedOverrideCandidate.distanceMiles} mi)`,
+                          tone: "ok",
+                        }
+                      : {
+                          text: `⚡ Unverified — auto-selects nearest connected (${fallbackDcMiles} mi)`,
+                          tone: "warn",
+                        }
                   : null,
                 pickTarget: "dc",
                 onSearch: (q) => searchDatacenters(q, 20),
@@ -1532,13 +2070,25 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
                 }),
                 onSelect: (d) => {
                   selectedDc = d;
+                  overrideDcSubNodeId = null;
+                  dcSubCandidatesKey = "";
                 },
                 onClear: () => {
                   selectedDc = null;
+                  overrideDcSubNodeId = null;
+                  dcSubCandidates = [];
+                  dcSubCandidatesKey = "";
                 },
               }),
             );
+            const subPicker = buildUnverifiedDcSubPicker();
+            if (subPicker) body.appendChild(subPicker);
           } else if (mode === "find-plants") {
+            const selectedOverrideCandidate =
+              overrideDcSubNodeId != null
+                ? dcSubCandidates.find((c) => c.subNodeId === overrideDcSubNodeId) ?? null
+                : null;
+
             body.appendChild(
               buildSearchBox<DatacenterSearchItem>({
                 label: "Target Data Center",
@@ -1552,10 +2102,15 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
                         text: `✓ Verified Link: ${selectedDc.verifiedSubstationName || "Substation"}`,
                         tone: "ok",
                       }
-                    : {
-                        text: `⚡ Unverified — will snap within ${fallbackDcMiles} mi`,
-                        tone: "warn",
-                      }
+                    : selectedOverrideCandidate
+                      ? {
+                          text: `🎯 Selected Sub: ${selectedOverrideCandidate.name} (${selectedOverrideCandidate.maxVoltageKv} kV · ${selectedOverrideCandidate.distanceMiles} mi)`,
+                          tone: "ok",
+                        }
+                      : {
+                          text: `⚡ Unverified — auto-selects nearest connected (${fallbackDcMiles} mi)`,
+                          tone: "warn",
+                        }
                   : null,
                 pickTarget: "dc",
                 onSearch: (q) => searchDatacenters(q, 20),
@@ -1565,12 +2120,19 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
                 }),
                 onSelect: (d) => {
                   selectedDc = d;
+                  overrideDcSubNodeId = null;
+                  dcSubCandidatesKey = "";
                 },
                 onClear: () => {
                   selectedDc = null;
+                  overrideDcSubNodeId = null;
+                  dcSubCandidates = [];
+                  dcSubCandidatesKey = "";
                 },
               }),
             );
+            const subPicker = buildUnverifiedDcSubPicker();
+            if (subPicker) body.appendChild(subPicker);
           } else {
             body.appendChild(
               buildSearchBox<SubstationSearchItem>({
@@ -1764,6 +2326,7 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
           togglesWrap.append(
             makeToggle("Include proposed / under-construction grid assets", includeProposed, (c) => {
               includeProposed = c;
+              render();
             }),
             makeToggle("Replace previous routing layers on map", replacePrevious, (c) => {
               replacePrevious = c;
@@ -1797,9 +2360,11 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
             "padding:9px 11px;border-radius:7px;border:1px solid hsl(var(--border));background:transparent;color:hsl(var(--muted-foreground));font-size:12px;cursor:pointer;";
           clearLayersBtn.addEventListener("click", () => {
             clearHitachiRoutingLayers();
-            lastRouteResult = null;
-            lastReachableResult = null;
+            plantDcRouteResult = null;
+            reachablePlantsResult = null;
+            subSubRouteResult = null;
             errorMessage = null;
+            setHoverTarget(null);
             render();
           });
           actionsRow.appendChild(clearLayersBtn);
@@ -1821,27 +2386,49 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
             body.appendChild(errEl);
           }
 
-          // Render Route Summary Card
-          if (lastRouteResult && lastRouteResult.routes.length > 0) {
+          // Rebuild row element maps for O(1) bidirectional Panel <-> Map hover highlight
+          plantRowEls.clear();
+          hopRowEls.clear();
+
+          // Render Route Summary Card ONLY for the active route tab (Plant <-> DC or Sub <-> Sub)
+          const activeTabRouteResult =
+            mode === "plant-dc"
+              ? plantDcRouteResult
+              : mode === "sub-sub"
+                ? subSubRouteResult
+                : null;
+          const activeTabSelectedRank =
+            mode === "plant-dc" ? plantDcSelectedRank : subSubSelectedRank;
+          const setActiveTabSelectedRank = (rank: number) => {
+            if (mode === "plant-dc") plantDcSelectedRank = rank;
+            else if (mode === "sub-sub") subSubSelectedRank = rank;
+          };
+
+          if (activeTabRouteResult && activeTabRouteResult.routes.length > 0) {
             const card = document.createElement("div");
             card.style.cssText =
               "display:flex;flex-direction:column;gap:9px;padding:10px;border-radius:8px;border:1px solid hsl(var(--border));background:hsl(var(--muted)/0.18);";
 
-            if (lastRouteResult.dcLinkMethod) {
+            if (activeTabRouteResult.dcLinkMethod) {
               const linkBadge = document.createElement("div");
-              const isVerified = lastRouteResult.dcLinkMethod === "VERIFIED_SUB_LINK";
+              const isVerified = activeTabRouteResult.dcLinkMethod === "VERIFIED_SUB_LINK";
+              const isCustom = activeTabRouteResult.dcLinkMethod === "USER_SELECTED_SUB";
               linkBadge.textContent = isVerified
-                ? `✓ Analyst-Verified DC Substation Tie (${lastRouteResult.dcTieMiles ?? 0} mi)`
-                : `⚡ Spatial Fallback DC Substation Snap (${lastRouteResult.dcTieMiles ?? 0} mi)`;
+                ? `✓ Analyst-Verified DC Substation Tie (${activeTabRouteResult.dcTieMiles ?? 0} mi)`
+                : isCustom
+                  ? `🎯 Selected DC Substation (${activeTabRouteResult.dcTieMiles ?? 0} mi)`
+                  : `⚡ Spatial Fallback DC Substation Snap (${activeTabRouteResult.dcTieMiles ?? 0} mi)`;
               linkBadge.style.cssText =
                 "padding:4px 8px;border-radius:5px;font-size:11px;font-weight:600;" +
                 (isVerified
                   ? "background:rgba(16,185,129,0.15);color:#10b981;"
-                  : "background:rgba(245,158,11,0.15);color:#f59e0b;");
+                  : isCustom
+                    ? "background:rgba(6,182,212,0.15);color:#06b6d4;"
+                    : "background:rgba(245,158,11,0.15);color:#f59e0b;");
               card.appendChild(linkBadge);
             }
 
-            if (lastRouteResult.routes.length > 1) {
+            if (activeTabRouteResult.routes.length > 1) {
               const activeMapFilterRank = getActiveRouteFilterRank();
               const headerRow = document.createElement("div");
               headerRow.style.cssText =
@@ -1850,7 +2437,7 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
               filterTitle.style.cssText = "font-size:11px;font-weight:600;color:hsl(var(--muted-foreground));";
               filterTitle.textContent =
                 activeMapFilterRank === null
-                  ? `Map showing all ${lastRouteResult.routes.length} routes (click to isolate)`
+                  ? `Map showing all ${activeTabRouteResult.routes.length} routes (click to isolate)`
                   : `Map filtered to Route #${activeMapFilterRank}`;
               const zoomRouteBtn = document.createElement("button");
               zoomRouteBtn.type = "button";
@@ -1870,7 +2457,7 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
               const allPill = document.createElement("button");
               allPill.type = "button";
               const isAllActive = activeMapFilterRank === null;
-              allPill.textContent = `All (${lastRouteResult.routes.length})`;
+              allPill.textContent = `All (${activeTabRouteResult.routes.length})`;
               allPill.style.cssText =
                 "padding:4px 9px;border-radius:12px;font-size:11px;font-weight:600;cursor:pointer;border:1.5px solid hsl(var(--primary));" +
                 (isAllActive
@@ -1882,13 +2469,13 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
               });
               rankTabs.appendChild(allPill);
 
-              for (const r of lastRouteResult.routes) {
+              for (const r of activeTabRouteResult.routes) {
                 const pill = document.createElement("button");
                 pill.type = "button";
                 const st = getRouteStyleForRank(r.routeRank);
                 const isMapFilteredToThis = activeMapFilterRank === r.routeRank;
                 const isCardInspecting =
-                  activeMapFilterRank === null && r.routeRank === selectedRouteRank;
+                  activeMapFilterRank === null && r.routeRank === activeTabSelectedRank;
                 pill.textContent = `#${r.routeRank} · ${r.totalMiles} mi`;
                 pill.title = isMapFilteredToThis
                   ? `Showing only Route #${r.routeRank} on map — click again to show all routes`
@@ -1901,7 +2488,7 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
                       ? `background:${st.color}22;color:hsl(var(--foreground));`
                       : "background:transparent;color:hsl(var(--foreground));");
                 pill.addEventListener("click", () => {
-                  selectedRouteRank = r.routeRank;
+                  setActiveTabSelectedRank(r.routeRank);
                   const nextFilter = isMapFilteredToThis ? null : r.routeRank;
                   applyRouteRankFilter(nextFilter, { api });
                   render();
@@ -1911,10 +2498,10 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
               card.appendChild(rankTabs);
             }
 
-            const effectiveInspectRank = getActiveRouteFilterRank() ?? selectedRouteRank;
+            const effectiveInspectRank = getActiveRouteFilterRank() ?? activeTabSelectedRank;
             const activeRoute =
-              lastRouteResult.routes.find((r) => r.routeRank === effectiveInspectRank) ??
-              lastRouteResult.routes[0]!;
+              activeTabRouteResult.routes.find((r) => r.routeRank === effectiveInspectRank) ??
+              activeTabRouteResult.routes[0]!;
 
             const kpiRow = document.createElement("div");
             kpiRow.style.cssText = "display:grid;grid-template-columns:repeat(3,1fr);gap:6px;text-align:center;";
@@ -1940,7 +2527,7 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
             }
 
             const hopsHeader = document.createElement("div");
-            hopsHeader.textContent = `Ordered Substation Path (${activeRoute.hops.length} hops — click to zoom)`;
+            hopsHeader.textContent = `Ordered Substation Path (${activeRoute.hops.length} hops — hover to highlight, click to zoom)`;
             hopsHeader.style.cssText = "font-size:11px;font-weight:600;margin-top:2px;";
             card.appendChild(hopsHeader);
 
@@ -1948,10 +2535,11 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
             hopsList.style.cssText =
               "display:flex;flex-direction:column;gap:3px;max-height:220px;overflow-y:auto;";
             for (const hop of activeRoute.hops) {
+              const hopKey = `${hop.routeRank}:${hop.hopOrder}`;
               const hopBtn = document.createElement("button");
               hopBtn.type = "button";
               hopBtn.style.cssText =
-                "display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 7px;border-radius:5px;border:1px solid hsl(var(--border)/0.6);background:hsl(var(--background));color:hsl(var(--foreground));font-size:11px;text-align:left;cursor:pointer;";
+                "display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 7px;border-radius:5px;border:1px solid hsl(var(--border)/0.6);background:hsl(var(--background));color:hsl(var(--foreground));font-size:11px;text-align:left;cursor:pointer;transition:background 0.1s,border-color 0.1s,box-shadow 0.1s;";
               const leftSpan = document.createElement("span");
               const stepTag = hop.voltageStepped
                 ? ` [${hop.incomingKv}→${hop.outgoingKv} kV]`
@@ -1966,38 +2554,71 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
               miSpan.textContent = `${hop.cumulativeMiles.toFixed(1)} mi`;
               miSpan.style.cssText = "font-size:10.5px;color:hsl(var(--muted-foreground));flex-shrink:0;";
               hopBtn.append(leftSpan, miSpan);
+              hopBtn.addEventListener("mouseenter", () => {
+                setHoverTarget({ kind: "hop", key: hopKey, lon: hop.lon, lat: hop.lat });
+              });
+              hopBtn.addEventListener("mouseleave", () => {
+                if (activeHoverTarget?.kind === "hop" && activeHoverTarget.key === hopKey) {
+                  setHoverTarget(null);
+                }
+              });
               hopBtn.addEventListener("click", () => {
                 const m = api.getMap?.() as any;
                 m?.flyTo?.({ center: [hop.lon, hop.lat], zoom: 13, duration: 1000 });
               });
+              hopRowEls.set(hopKey, hopBtn);
               hopsList.appendChild(hopBtn);
             }
             card.appendChild(hopsList);
             body.appendChild(card);
           }
 
-          // Render Reachable Plants Discovery List
-          if (lastReachableResult) {
+          // Render Reachable Plants Discovery List ONLY on the Find Plants tab
+          if (mode === "find-plants" && reachablePlantsResult) {
             const card = document.createElement("div");
             card.style.cssText =
               "display:flex;flex-direction:column;gap:7px;padding:10px;border-radius:8px;border:1px solid hsl(var(--border));background:hsl(var(--muted)/0.18);";
 
+            const titleRow = document.createElement("div");
+            titleRow.style.cssText =
+              "display:flex;align-items:center;justify-content:space-between;gap:6px;";
             const title = document.createElement("div");
-            title.style.cssText = "font-size:12px;font-weight:600;";
-            title.textContent = `${lastReachableResult.plants.length} Reachable Plants for ${lastReachableResult.datacenterName}`;
-            card.appendChild(title);
+            title.style.cssText = "font-size:12px;font-weight:600;min-width:0;";
+            title.textContent = `${reachablePlantsResult.plants.length} Reachable Plants for ${reachablePlantsResult.datacenterName}`;
+
+            const routeFromMapBtn = document.createElement("button");
+            routeFromMapBtn.type = "button";
+            const isRoutePickArmed = activePickTarget === "route-plant-from-map";
+            routeFromMapBtn.textContent = isRoutePickArmed ? "✕ Cancel" : "🎯 Route from Map";
+            routeFromMapBtn.title = "Click any power plant on the map to immediately route it to this Data Center";
+            routeFromMapBtn.style.cssText =
+              "padding:3px 7px;border-radius:5px;font-size:10.5px;font-weight:600;cursor:pointer;flex-shrink:0;border:1px solid " +
+              (isRoutePickArmed
+                ? "#06b6d4;background:#06b6d4;color:#0f172a;"
+                : "#06b6d4;background:rgba(6,182,212,0.12);color:#06b6d4;");
+            routeFromMapBtn.addEventListener("click", () => armMapPicker("route-plant-from-map"));
+
+            titleRow.append(title, routeFromMapBtn);
+            card.appendChild(titleRow);
 
             const subNote = document.createElement("div");
             subNote.style.cssText = "font-size:11px;color:hsl(var(--muted-foreground));";
-            subNote.textContent = `Grid entry: ${lastReachableResult.dcSubName} (${lastReachableResult.dcLinkMethod === "VERIFIED_SUB_LINK" ? "Verified" : `${lastReachableResult.dcTieMiles} mi snap`})`;
+            const linkDesc =
+              reachablePlantsResult.dcLinkMethod === "VERIFIED_SUB_LINK"
+                ? "Verified"
+                : reachablePlantsResult.dcLinkMethod === "USER_SELECTED_SUB"
+                  ? `Selected · ${reachablePlantsResult.dcTieMiles} mi`
+                  : `${reachablePlantsResult.dcTieMiles} mi snap`;
+            subNote.textContent = `Grid entry: ${reachablePlantsResult.dcSubName} (${linkDesc}) · Hover to highlight`;
             card.appendChild(subNote);
 
             const list = document.createElement("div");
             list.style.cssText = "display:flex;flex-direction:column;gap:5px;max-height:270px;overflow-y:auto;";
-            for (const p of lastReachableResult.plants) {
+            for (const p of reachablePlantsResult.plants) {
+              const plantKey = String(p.plantId);
               const row = document.createElement("div");
               row.style.cssText =
-                "display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;border-radius:6px;border:1px solid hsl(var(--border)/0.7);background:hsl(var(--background));";
+                "display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;border-radius:6px;border:1px solid hsl(var(--border)/0.7);background:hsl(var(--background));cursor:pointer;transition:background 0.1s,border-color 0.1s,box-shadow 0.1s;";
               const info = document.createElement("div");
               info.style.cssText = "min-width:0;display:flex;flex-direction:column;gap:1px;";
               const nm = document.createElement("div");
@@ -2010,12 +2631,34 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
               meta.style.cssText = "font-size:10.5px;color:hsl(var(--muted-foreground));";
               info.append(nm, meta);
 
+              row.addEventListener("mouseenter", () => {
+                setHoverTarget({
+                  kind: "plant",
+                  key: plantKey,
+                  lon: p.lon,
+                  lat: p.lat,
+                  dcLon: reachablePlantsResult!.dcLon,
+                  dcLat: reachablePlantsResult!.dcLat,
+                });
+              });
+              row.addEventListener("mouseleave", () => {
+                if (activeHoverTarget?.kind === "plant" && activeHoverTarget.key === plantKey) {
+                  setHoverTarget(null);
+                }
+              });
+              row.addEventListener("click", () => {
+                const m = api.getMap?.() as any;
+                m?.flyTo?.({ center: [p.lon, p.lat], zoom: 11.5, duration: 900 });
+              });
+
               const routeBtn = document.createElement("button");
               routeBtn.type = "button";
               routeBtn.textContent = "Route →";
               routeBtn.style.cssText =
                 "padding:4px 8px;border-radius:5px;border:1px solid #06b6d4;background:rgba(6,182,212,0.14);color:#22d3ee;font-size:11px;font-weight:600;cursor:pointer;flex-shrink:0;";
-              routeBtn.addEventListener("click", () => {
+              routeBtn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                setHoverTarget(null);
                 selectedPlant = {
                   plantId: p.plantId,
                   plantName: p.plantName,
@@ -2032,6 +2675,7 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
                 void runAction();
               });
               row.append(info, routeBtn);
+              plantRowEls.set(plantKey, row);
               list.appendChild(row);
             }
             card.appendChild(list);
@@ -2039,6 +2683,7 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
           }
 
           container.appendChild(body);
+          applyRowHighlightStyles();
         };
 
         rerenderPanel = render;
@@ -2048,13 +2693,126 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
           if (nextFilterRank !== lastObservedFilterRank) {
             lastObservedFilterRank = nextFilterRank;
             if (nextFilterRank !== null) {
-              selectedRouteRank = nextFilterRank;
+              if (mode === "plant-dc") plantDcSelectedRank = nextFilterRank;
+              else if (mode === "sub-sub") subSubSelectedRank = nextFilterRank;
             }
             render();
           }
         });
+
+        // Map -> Panel bidirectional hover listener (throttled via requestAnimationFrame)
+        const map = api.getMap?.() as any;
+        let hoverRafId: number | null = null;
+        let lastHoverFromMap = false;
+
+        const onMapMouseMove = (ev: any) => {
+          if (activePickTarget || !ev?.point || !map || typeof map.queryRenderedFeatures !== "function") {
+            return;
+          }
+          if (hoverRafId !== null) return;
+          const pt = ev.point;
+          hoverRafId = requestAnimationFrame(() => {
+            hoverRafId = null;
+            try {
+              const pad = 8;
+              const bbox = [
+                [pt.x - pad, pt.y - pad],
+                [pt.x + pad, pt.y + pad],
+              ];
+              const hits = map.queryRenderedFeatures(bbox) || [];
+
+              if (mode === "find-plants" && reachablePlantsResult) {
+                for (const h of hits) {
+                  const props = h?.properties;
+                  if (props?.plant_id == null) continue;
+                  const pid = Number(props.plant_id);
+                  const matched = reachablePlantsResult.plants.find((p) => p.plantId === pid);
+                  if (matched) {
+                    lastHoverFromMap = true;
+                    setHoverTarget(
+                      {
+                        kind: "plant",
+                        key: String(matched.plantId),
+                        lon: matched.lon,
+                        lat: matched.lat,
+                        dcLon: reachablePlantsResult.dcLon,
+                        dcLat: reachablePlantsResult.dcLat,
+                      },
+                      { fromMap: true },
+                    );
+                    return;
+                  }
+                }
+              } else if (mode === "plant-dc" || mode === "sub-sub") {
+                const tabRes = mode === "plant-dc" ? plantDcRouteResult : subSubRouteResult;
+                const tabRank =
+                  getActiveRouteFilterRank() ??
+                  (mode === "plant-dc" ? plantDcSelectedRank : subSubSelectedRank);
+                const activeRoute =
+                  tabRes?.routes.find((r) => r.routeRank === tabRank) ?? tabRes?.routes[0];
+                if (activeRoute) {
+                  for (const h of hits) {
+                    const props = h?.properties;
+                    if (props?.hop_order == null) continue;
+                    const hopOrder = Number(props.hop_order);
+                    const hitRank = props.route_rank != null ? Number(props.route_rank) : activeRoute.routeRank;
+                    const matched = activeRoute.hops.find(
+                      (hp) => hp.hopOrder === hopOrder && hp.routeRank === hitRank,
+                    );
+                    if (matched) {
+                      lastHoverFromMap = true;
+                      setHoverTarget(
+                        {
+                          kind: "hop",
+                          key: `${matched.routeRank}:${matched.hopOrder}`,
+                          lon: matched.lon,
+                          lat: matched.lat,
+                        },
+                        { fromMap: true },
+                      );
+                      return;
+                    }
+                  }
+                }
+              }
+
+              if (lastHoverFromMap) {
+                lastHoverFromMap = false;
+                setHoverTarget(null);
+              }
+            } catch {
+              // Ignore transient map query errors
+            }
+          });
+        };
+
+        const onMapMouseLeave = () => {
+          if (lastHoverFromMap) {
+            lastHoverFromMap = false;
+            setHoverTarget(null);
+          }
+        };
+
+        if (map && typeof map.on === "function") {
+          map.on("mousemove", onMapMouseMove);
+        }
+        const canvasEl = map?.getCanvas?.();
+        canvasEl?.addEventListener?.("mouseleave", onMapMouseLeave);
+
         render();
         return () => {
+          if (hoverRafId !== null && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(hoverRafId);
+          }
+          if (map && typeof map.off === "function") {
+            try {
+              map.off("mousemove", onMapMouseMove);
+            } catch {
+              // Ignore
+            }
+          }
+          canvasEl?.removeEventListener?.("mouseleave", onMapMouseLeave);
+          clearMapHoverOverlay(api);
           unsubStoreSync();
           disarmMapPicker();
           rerenderPanel = null;
@@ -2066,6 +2824,7 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
   },
 
   deactivate(api: GeoLibreAppAPI) {
+    activePanelSyncListener = null;
     api.closeRightPanel?.(HITACHI_ROUTING_PLUGIN_ID);
     if (unregisterRoutingPanel) {
       unregisterRoutingPanel();

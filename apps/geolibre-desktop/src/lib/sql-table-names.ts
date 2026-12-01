@@ -142,7 +142,7 @@ export function assignTableNames<
   L extends Pick<GeoLibreLayer, "id" | "name" | "geojson"> & {
     metadata?: Record<string, unknown>;
   },
->(layers: readonly L[]): Array<{ layer: L; tableName: string }> {
+>(layers: readonly L[], includeRemoteCatalog = false): Array<{ layer: L; tableName: string }> {
   const assigned: Array<{ layer: L; tableName: string }> = [];
   const usedNames = new Set<string>();
   for (const layer of layers) {
@@ -157,6 +157,7 @@ export function assignTableNames<
     usedNames.add(tableName);
     assigned.push({ layer, tableName });
   }
+  if (!includeRemoteCatalog) return assigned;
   const catalog = (globalThis as unknown as { __geolibreRemoteSqlCatalog?: Map<string, string> })
     .__geolibreRemoteSqlCatalog;
   if (catalog) {

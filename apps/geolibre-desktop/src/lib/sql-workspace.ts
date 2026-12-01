@@ -227,7 +227,7 @@ export async function registerLayerTables(
     registeredParquetHandles.set(db, dbHandles);
   }
 
-  for (const { layer, tableName } of assignTableNames(layers)) {
+  for (const { layer, tableName } of assignTableNames(layers, true)) {
     // Optimization: skip registering layers that the query does not even reference.
     // This saves massive JSON.stringify + WASM IO overhead on every query for heavy maps.
     if (statementLower && !statementLower.includes(tableName.toLowerCase())) {

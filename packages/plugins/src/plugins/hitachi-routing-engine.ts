@@ -15,9 +15,17 @@ const ROUTING_BLOBS: Record<string, string> = {
 };
 
 let customSqlRunnerForTests: HitachiRoutingSqlRunner | null = null;
+let routingEngineWarmed = false;
+
+export function isRoutingEngineReady(): boolean {
+  return routingEngineWarmed;
+}
 
 export function __setHitachiRoutingSqlRunnerForTests(runner: HitachiRoutingSqlRunner | null): void {
   customSqlRunnerForTests = runner;
+  if (runner === null) {
+    routingEngineWarmed = false;
+  }
 }
 
 function getSqlRunner(): HitachiRoutingSqlRunner {
@@ -45,7 +53,9 @@ async function resolveRoutingParquetViews(): Promise<Record<string, string>> {
 export async function execRoutingSql(sql: string): Promise<Record<string, unknown>[]> {
   const runner = getSqlRunner();
   const views = customSqlRunnerForTests ? {} : await resolveRoutingParquetViews();
-  return runner(views, sql);
+  const rows = await runner(views, sql);
+  routingEngineWarmed = true;
+  return rows;
 }
 
 function sqlLiteral(val: string): string {
@@ -144,10 +154,23 @@ export interface RouteCorridorSummary {
   bounds: [number, number, number, number] | null;
 }
 
+export type DcLinkMethod = "VERIFIED_SUB_LINK" | "NEAREST_SUB_FALLBACK" | "USER_SELECTED_SUB";
+
+export interface NearbySubstationCandidate {
+  subNodeId: number;
+  name: string;
+  maxVoltageKv: number;
+  owner: string;
+  assetStatus: string;
+  distanceMiles: number;
+  lon: number;
+  lat: number;
+}
+
 export interface GridRoutingResult {
   originLabel: string;
   destinationLabel: string;
-  dcLinkMethod?: "VERIFIED_SUB_LINK" | "NEAREST_SUB_FALLBACK";
+  dcLinkMethod?: DcLinkMethod;
   dcTieMiles?: number;
   plantLinkMethod?: string;
   plantTieMiles?: number;
@@ -179,7 +202,7 @@ export interface ReachablePlantsResult {
   datacenterName: string;
   dcSubNodeId: number;
   dcSubName: string;
-  dcLinkMethod: "VERIFIED_SUB_LINK" | "NEAREST_SUB_FALLBACK";
+  dcLinkMethod: DcLinkMethod;
   dcTieMiles: number;
   dcLon: number;
   dcLat: number;
@@ -463,12 +486,7 @@ export async function snapClickToNearestSubstation(
   };
 }
 
-async function resolveDcSubstationEndpoint(
-  datacenterId: number,
-  minKv: number,
-  includeProposed: boolean,
-  fallbackDcMiles: number,
-): Promise<{
+interface ResolvedDcEndpoint {
   datacenterName: string;
   dcLon: number;
   dcLat: number;
@@ -476,9 +494,84 @@ async function resolveDcSubstationEndpoint(
   subName: string;
   subLon: number;
   subLat: number;
-  linkMethod: "VERIFIED_SUB_LINK" | "NEAREST_SUB_FALLBACK";
+  linkMethod: DcLinkMethod;
   tieMiles: number;
-}> {
+}
+
+/**
+ * Lists nearby non-tap substations within `fallbackDcMiles` of a Data Center
+ * matching `minKv` and `includeProposed`, ordered closest-first so users can
+ * manually pick an entry substation for unverified data centers.
+ */
+export async function listNearbySubstationsForDatacenter(
+  datacenterId: number,
+  minKv = 0,
+  includeProposed = false,
+  fallbackDcMiles = 10,
+  limit = 10,
+): Promise<NearbySubstationCandidate[]> {
+  const dcRows = await execRoutingSql(`
+    SELECT lon, lat
+    FROM __hr_dcs
+    WHERE datacenterid = ${Math.trunc(datacenterId)}
+    LIMIT 1
+  `);
+  if (dcRows.length === 0) return [];
+  const dcLon = toNum(dcRows[0]!.lon);
+  const dcLat = toNum(dcRows[0]!.lat);
+
+  const radius = Math.max(1, fallbackDcMiles);
+  const dLat = radius / 68.0;
+  const cosLat = Math.max(0.2, Math.cos((dcLat * Math.PI) / 180));
+  const dLon = radius / (69.172 * cosLat);
+  const statusSql = includeProposed ? "" : "AND n.asset_status = 'IN_SERVICE'";
+  const kvFloor = Math.max(0, Math.trunc(minKv));
+  const safeLimit = Math.max(1, Math.min(25, Math.trunc(limit)));
+
+  const subRows = await execRoutingSql(`
+    SELECT
+      n.sub_node_id,
+      n.name,
+      n.max_voltage_kv,
+      n.owner,
+      n.asset_status,
+      n.lon,
+      n.lat,
+      ROUND(SQRT(POW((n.lon - ${dcLon}) * ${69.172 * cosLat}, 2) + POW((n.lat - ${dcLat}) * 68.703, 2)), 2) AS dist_mi
+    FROM __hr_nodes n
+    WHERE n.is_tap = FALSE
+      ${statusSql}
+      AND n.lon BETWEEN ${dcLon - dLon} AND ${dcLon + dLon}
+      AND n.lat BETWEEN ${dcLat - dLat} AND ${dcLat + dLat}
+      AND EXISTS (
+        SELECT 1 FROM __hr_buses b
+        WHERE b.sub_node_id = n.sub_node_id AND b.voltage_kv >= ${kvFloor}
+      )
+    ORDER BY dist_mi ASC, COALESCE(n.max_voltage_kv, 0) DESC
+    LIMIT ${safeLimit}
+  `);
+
+  return subRows
+    .map((s) => ({
+      subNodeId: toNum(s.sub_node_id),
+      name: toStr(s.name, `Substation ${s.sub_node_id}`),
+      maxVoltageKv: toInt(s.max_voltage_kv),
+      owner: toStr(s.owner),
+      assetStatus: toStr(s.asset_status),
+      distanceMiles: toNum(s.dist_mi),
+      lon: toNum(s.lon),
+      lat: toNum(s.lat),
+    }))
+    .filter((c) => c.distanceMiles <= radius);
+}
+
+async function resolveDcSubstationCandidates(
+  datacenterId: number,
+  minKv: number,
+  includeProposed: boolean,
+  fallbackDcMiles: number,
+  overrideDcSubNodeId?: number | null,
+): Promise<ResolvedDcEndpoint[]> {
   const dcRows = await execRoutingSql(`
     SELECT
       dc.datacenterid,
@@ -503,24 +596,57 @@ async function resolveDcSubstationEndpoint(
   const dcLon = toNum(dc.lon);
   const dcLat = toNum(dc.lat);
   const dcName = toStr(dc.datacenter_name, `Data Center ${datacenterId}`);
+  const cosLat = Math.max(0.2, Math.cos((dcLat * Math.PI) / 180));
+
+  if (overrideDcSubNodeId != null && Number.isFinite(overrideDcSubNodeId)) {
+    const ovRows = await execRoutingSql(`
+      SELECT
+        sub_node_id,
+        name,
+        lon,
+        lat,
+        ROUND(SQRT(POW((lon - ${dcLon}) * ${69.172 * cosLat}, 2) + POW((lat - ${dcLat}) * 68.703, 2)), 2) AS dist_mi
+      FROM __hr_nodes
+      WHERE sub_node_id = ${Math.trunc(overrideDcSubNodeId)}
+      LIMIT 1
+    `);
+    if (ovRows.length === 0) {
+      throw new Error(`Selected override substation ${overrideDcSubNodeId} was not found.`);
+    }
+    const ov = ovRows[0]!;
+    return [
+      {
+        datacenterName: dcName,
+        dcLon,
+        dcLat,
+        subNodeId: toNum(ov.sub_node_id),
+        subName: toStr(ov.name, `Substation ${ov.sub_node_id}`),
+        subLon: toNum(ov.lon),
+        subLat: toNum(ov.lat),
+        linkMethod: "USER_SELECTED_SUB",
+        tieMiles: toNum(ov.dist_mi),
+      },
+    ];
+  }
 
   if (dc.verified_sub_node_id != null && dc.v_sub_lon != null) {
-    return {
-      datacenterName: dcName,
-      dcLon,
-      dcLat,
-      subNodeId: toNum(dc.verified_sub_node_id),
-      subName: toStr(dc.v_sub_name || dc.verified_substation_name, "Verified Substation"),
-      subLon: toNum(dc.v_sub_lon),
-      subLat: toNum(dc.v_sub_lat),
-      linkMethod: "VERIFIED_SUB_LINK",
-      tieMiles: toNum(dc.verified_distance_miles),
-    };
+    return [
+      {
+        datacenterName: dcName,
+        dcLon,
+        dcLat,
+        subNodeId: toNum(dc.verified_sub_node_id),
+        subName: toStr(dc.v_sub_name || dc.verified_substation_name, "Verified Substation"),
+        subLon: toNum(dc.v_sub_lon),
+        subLat: toNum(dc.v_sub_lat),
+        linkMethod: "VERIFIED_SUB_LINK",
+        tieMiles: toNum(dc.verified_distance_miles),
+      },
+    ];
   }
 
   const radius = Math.max(1, fallbackDcMiles);
   const dLat = radius / 68.0;
-  const cosLat = Math.max(0.2, Math.cos((dcLat * Math.PI) / 180));
   const dLon = radius / (69.172 * cosLat);
   const statusSql = includeProposed ? "" : "AND n.asset_status = 'IN_SERVICE'";
   const kvFloor = Math.max(0, Math.trunc(minKv));
@@ -541,17 +667,17 @@ async function resolveDcSubstationEndpoint(
         SELECT 1 FROM __hr_buses b
         WHERE b.sub_node_id = n.sub_node_id AND b.voltage_kv >= ${kvFloor}
       )
-    ORDER BY dist_mi ASC
-    LIMIT 1
+    ORDER BY dist_mi ASC, COALESCE(n.max_voltage_kv, 0) DESC
+    LIMIT 3
   `);
 
-  if (subRows.length === 0 || toNum(subRows[0]!.dist_mi, 9999) > radius) {
+  const validCandidates = subRows.filter((s) => toNum(s.dist_mi, 9999) <= radius);
+  if (validCandidates.length === 0) {
     throw new Error(
       `No substation (${kvFloor > 0 ? `>= ${kvFloor} kV` : "any voltage"}) found within ${radius} miles of "${dcName}". Try increasing the Fallback Radius or lowering Min Voltage.`,
     );
   }
-  const s = subRows[0]!;
-  return {
+  return validCandidates.map((s) => ({
     datacenterName: dcName,
     dcLon,
     dcLat,
@@ -561,7 +687,7 @@ async function resolveDcSubstationEndpoint(
     subLat: toNum(s.lat),
     linkMethod: "NEAREST_SUB_FALLBACK",
     tieMiles: toNum(s.dist_mi),
-  };
+  }));
 }
 
 function updateBounds(
@@ -624,7 +750,7 @@ export interface RouteSubstationsOptions {
     lon: number;
     lat: number;
     kind: "DATACENTER" | "SUBSTATION";
-    linkMethod?: "VERIFIED_SUB_LINK" | "NEAREST_SUB_FALLBACK";
+    linkMethod?: DcLinkMethod;
     tieMiles?: number;
   };
 }
@@ -1214,6 +1340,7 @@ export interface RoutePlantToDcOptions {
   minKv?: number;
   includeProposed?: boolean;
   fallbackDcMiles?: number;
+  overrideDcSubNodeId?: number | null;
 }
 
 export async function routePlantToDatacenter(
@@ -1251,38 +1378,49 @@ export async function routePlantToDatacenter(
   }
   const plant = plantRows[0]!;
 
-  // 2. Resolve Datacenter -> Verified link or spatial fallback within fallbackDcMiles
-  const dcResolved = await resolveDcSubstationEndpoint(
+  // 2. Resolve Datacenter -> User override, verified link, or top-3 spatial fallback candidates
+  const dcCandidates = await resolveDcSubstationCandidates(
     opts.datacenterId,
     minKv,
     includeProposed,
     fallbackDcMiles,
+    opts.overrideDcSubNodeId,
   );
 
-  // 3. Route between the two resolved substations
-  return routeBetweenSubstations({
-    startSubNodeId: toNum(plant.sub_node_id),
-    endSubNodeId: dcResolved.subNodeId,
-    k: opts.k ?? 1,
-    minKv,
-    includeProposed,
-    originMeta: {
-      label: toStr(plant.plant_name, `Plant ${opts.plantId}`),
-      lon: toNum(plant.lon),
-      lat: toNum(plant.lat),
-      kind: "PLANT",
-      linkMethod: toStr(plant.link_method),
-      tieMiles: toNum(plant.distance_miles),
-    },
-    destMeta: {
-      label: dcResolved.datacenterName,
-      lon: dcResolved.dcLon,
-      lat: dcResolved.dcLat,
-      kind: "DATACENTER",
-      linkMethod: dcResolved.linkMethod,
-      tieMiles: dcResolved.tieMiles,
-    },
-  });
+  // 3. Route between the plant POI and the first connected DC substation candidate
+  let lastErr: unknown = null;
+  for (const dcResolved of dcCandidates) {
+    try {
+      return await routeBetweenSubstations({
+        startSubNodeId: toNum(plant.sub_node_id),
+        endSubNodeId: dcResolved.subNodeId,
+        k: opts.k ?? 1,
+        minKv,
+        includeProposed,
+        originMeta: {
+          label: toStr(plant.plant_name, `Plant ${opts.plantId}`),
+          lon: toNum(plant.lon),
+          lat: toNum(plant.lat),
+          kind: "PLANT",
+          linkMethod: toStr(plant.link_method),
+          tieMiles: toNum(plant.distance_miles),
+        },
+        destMeta: {
+          label: dcResolved.datacenterName,
+          lon: dcResolved.dcLon,
+          lat: dcResolved.dcLat,
+          kind: "DATACENTER",
+          linkMethod: dcResolved.linkMethod,
+          tieMiles: dcResolved.tieMiles,
+        },
+      });
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error("No connected transmission path found to any nearby substation.");
 }
 
 export interface FindPlantsForDcOptions {
@@ -1292,6 +1430,7 @@ export interface FindPlantsForDcOptions {
   minKv?: number;
   includeProposed?: boolean;
   fallbackDcMiles?: number;
+  overrideDcSubNodeId?: number | null;
   limit?: number;
 }
 
@@ -1305,125 +1444,140 @@ export async function findReachablePlantsForDatacenter(
   const fallbackDcMiles = opts.fallbackDcMiles ?? 10;
   const limit = Math.max(1, Math.min(50, Math.trunc(opts.limit ?? 20)));
 
-  const dcResolved = await resolveDcSubstationEndpoint(
+  const dcCandidates = await resolveDcSubstationCandidates(
     opts.datacenterId,
     minKv,
     includeProposed,
     fallbackDcMiles,
+    opts.overrideDcSubNodeId,
   );
 
   const padDeg = Math.max(1.5, maxMiles / 45.0);
-  const minLon = dcResolved.subLon - padDeg;
-  const maxLon = dcResolved.subLon + padDeg;
-  const minLat = dcResolved.subLat - padDeg;
-  const maxLat = dcResolved.subLat + padDeg;
   const statusClause = includeProposed ? "" : "AND asset_status = 'IN_SERVICE'";
 
-  const innerEdgesSql = [
-    "SELECT CAST(edge_id AS BIGINT) AS id, CAST(source AS BIGINT) AS source, CAST(target AS BIGINT) AS target, CAST(cost AS DOUBLE) AS cost, CAST(reverse_cost AS DOUBLE) AS reverse_cost",
-    "FROM __hr_edges",
-    `WHERE cx BETWEEN ${minLon.toFixed(4)} AND ${maxLon.toFixed(4)}`,
-    `AND cy BETWEEN ${minLat.toFixed(4)} AND ${maxLat.toFixed(4)}`,
-    statusClause,
-    `AND ((edge_kind = 'TERMINAL' AND u_sub_node_id = ${dcResolved.subNodeId} AND to_voltage_kv >= ${minKv})`,
-    `OR (edge_kind = 'TRANSFORMER' AND LEAST(voltage_kv, to_voltage_kv) >= ${minKv})`,
-    `OR (edge_kind = 'LINE' AND voltage_kv >= ${minKv}))`,
-  ]
-    .filter(Boolean)
-    .join(" ");
+  let firstResult: ReachablePlantsResult | null = null;
 
-  const cosLat = Math.max(0.2, Math.cos((dcResolved.dcLat * Math.PI) / 180));
-  const rows = await execRoutingSql(`
-    WITH dd AS (
-      SELECT node, agg_cost
-      FROM duckrouting_driving_distance(
-        ${sqlLiteral(innerEdgesSql)},
-        ${dcResolved.subNodeId}::BIGINT,
-        ${(maxMiles * 1.65).toFixed(2)}::DOUBLE,
-        directed := FALSE
+  for (const dcResolved of dcCandidates) {
+    const minLon = dcResolved.subLon - padDeg;
+    const maxLon = dcResolved.subLon + padDeg;
+    const minLat = dcResolved.subLat - padDeg;
+    const maxLat = dcResolved.subLat + padDeg;
+
+    const innerEdgesSql = [
+      "SELECT CAST(edge_id AS BIGINT) AS id, CAST(source AS BIGINT) AS source, CAST(target AS BIGINT) AS target, CAST(cost AS DOUBLE) AS cost, CAST(reverse_cost AS DOUBLE) AS reverse_cost",
+      "FROM __hr_edges",
+      `WHERE cx BETWEEN ${minLon.toFixed(4)} AND ${maxLon.toFixed(4)}`,
+      `AND cy BETWEEN ${minLat.toFixed(4)} AND ${maxLat.toFixed(4)}`,
+      statusClause,
+      `AND ((edge_kind = 'TERMINAL' AND u_sub_node_id = ${dcResolved.subNodeId} AND to_voltage_kv >= ${minKv})`,
+      `OR (edge_kind = 'TRANSFORMER' AND LEAST(voltage_kv, to_voltage_kv) >= ${minKv})`,
+      `OR (edge_kind = 'LINE' AND voltage_kv >= ${minKv}))`,
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    const cosLat = Math.max(0.2, Math.cos((dcResolved.dcLat * Math.PI) / 180));
+    const rows = await execRoutingSql(`
+      WITH dd AS (
+        SELECT node, agg_cost
+        FROM duckrouting_driving_distance(
+          ${sqlLiteral(innerEdgesSql)},
+          ${dcResolved.subNodeId}::BIGINT,
+          ${(maxMiles * 1.65).toFixed(2)}::DOUBLE,
+          directed := FALSE
+        )
+      ),
+      reachable_subs AS (
+        SELECT bv.sub_node_id, MIN(dd.agg_cost) AS best_cost
+        FROM dd
+        JOIN __hr_buses bv ON bv.vertex_id = dd.node
+        GROUP BY bv.sub_node_id
+        UNION
+        SELECT ${dcResolved.subNodeId}::BIGINT AS sub_node_id, 0.0 AS best_cost
+      ),
+      candidate_plants AS (
+        SELECT
+          pm.plant_id,
+          ANY_VALUE(pm.plant_name) AS plant_name,
+          ANY_VALUE(pm.state) AS plant_state,
+          MAX(pm.operating_mw) AS operating_mw,
+          MAX(pm.planned_mw) AS planned_mw,
+          ANY_VALUE(pm.plant_status) AS plant_status,
+          ARG_MIN(pm.sub_node_id, rs.best_cost) AS plant_sub_id,
+          ARG_MIN(pm.substation_name, rs.best_cost) AS plant_sub_name,
+          MIN(rs.best_cost) AS best_cost,
+          ANY_VALUE(pm.lon) AS lon,
+          ANY_VALUE(pm.lat) AS lat,
+          ROUND(SQRT(POW((ANY_VALUE(pm.lon) - ${dcResolved.dcLon}) * ${69.172 * cosLat}, 2) + POW((ANY_VALUE(pm.lat) - ${dcResolved.dcLat}) * 68.703, 2)), 2) AS crow_flies_miles
+        FROM reachable_subs rs
+        JOIN __hr_plants pm ON pm.sub_node_id = rs.sub_node_id
+        WHERE (${includeProposed ? "TRUE" : "pm.plant_status = 'IN_SERVICE'"})
+          AND (COALESCE(pm.operating_mw, 0) + ${includeProposed ? "COALESCE(pm.planned_mw, 0)" : "0"}) >= ${minPlantMw}
+        GROUP BY pm.plant_id
       )
-    ),
-    reachable_subs AS (
-      SELECT bv.sub_node_id, MIN(dd.agg_cost) AS best_cost
-      FROM dd
-      JOIN __hr_buses bv ON bv.vertex_id = dd.node
-      GROUP BY bv.sub_node_id
-      UNION
-      SELECT ${dcResolved.subNodeId}::BIGINT AS sub_node_id, 0.0 AS best_cost
-    ),
-    candidate_plants AS (
-      SELECT
-        pm.plant_id,
-        ANY_VALUE(pm.plant_name) AS plant_name,
-        ANY_VALUE(pm.state) AS plant_state,
-        MAX(pm.operating_mw) AS operating_mw,
-        MAX(pm.planned_mw) AS planned_mw,
-        ANY_VALUE(pm.plant_status) AS plant_status,
-        ARG_MIN(pm.sub_node_id, rs.best_cost) AS plant_sub_id,
-        ARG_MIN(pm.substation_name, rs.best_cost) AS plant_sub_name,
-        MIN(rs.best_cost) AS best_cost,
-        ANY_VALUE(pm.lon) AS lon,
-        ANY_VALUE(pm.lat) AS lat,
-        ROUND(SQRT(POW((ANY_VALUE(pm.lon) - ${dcResolved.dcLon}) * ${69.172 * cosLat}, 2) + POW((ANY_VALUE(pm.lat) - ${dcResolved.dcLat}) * 68.703, 2)), 2) AS crow_flies_miles
-      FROM reachable_subs rs
-      JOIN __hr_plants pm ON pm.sub_node_id = rs.sub_node_id
-      WHERE (${includeProposed ? "TRUE" : "pm.plant_status = 'IN_SERVICE'"})
-        AND (COALESCE(pm.operating_mw, 0) + ${includeProposed ? "COALESCE(pm.planned_mw, 0)" : "0"}) >= ${minPlantMw}
-      GROUP BY pm.plant_id
-    )
-    SELECT *
-    FROM candidate_plants
-    ORDER BY best_cost ASC, operating_mw DESC
-    LIMIT ${limit}
-  `);
+      SELECT *
+      FROM candidate_plants
+      ORDER BY best_cost ASC, operating_mw DESC
+      LIMIT ${limit}
+    `);
 
-  const plants: ReachablePlantItem[] = rows.map((r, idx) => ({
-    rank: idx + 1,
-    plantId: toInt(r.plant_id),
-    plantName: toStr(r.plant_name, `Plant ${r.plant_id}`),
-    plantState: toStr(r.plant_state),
-    operatingMw: toNum(r.operating_mw),
-    plannedMw: toNum(r.planned_mw),
-    plantStatus: toStr(r.plant_status),
-    plantSubNodeId: toNum(r.plant_sub_id),
-    plantSubName: toStr(r.plant_sub_name),
-    gridWeightedCost: Number(toNum(r.best_cost).toFixed(2)),
-    crowFliesMiles: Number(toNum(r.crow_flies_miles).toFixed(2)),
-    lon: toNum(r.lon),
-    lat: toNum(r.lat),
-  }));
+    const plants: ReachablePlantItem[] = rows.map((r, idx) => ({
+      rank: idx + 1,
+      plantId: toInt(r.plant_id),
+      plantName: toStr(r.plant_name, `Plant ${r.plant_id}`),
+      plantState: toStr(r.plant_state),
+      operatingMw: toNum(r.operating_mw),
+      plannedMw: toNum(r.planned_mw),
+      plantStatus: toStr(r.plant_status),
+      plantSubNodeId: toNum(r.plant_sub_id),
+      plantSubName: toStr(r.plant_sub_name),
+      gridWeightedCost: Number(toNum(r.best_cost).toFixed(2)),
+      crowFliesMiles: Number(toNum(r.crow_flies_miles).toFixed(2)),
+      lon: toNum(r.lon),
+      lat: toNum(r.lat),
+    }));
 
-  const features: Feature[] = plants.map((p) => ({
-    type: "Feature",
-    properties: {
-      rank: p.rank,
-      plant_id: p.plantId,
-      plant_name: p.plantName,
-      state: p.plantState,
-      operating_mw: p.operatingMw,
-      planned_mw: p.plannedMw,
-      status: p.plantStatus,
-      poi_substation: p.plantSubName,
-      grid_score: p.gridWeightedCost,
-      crow_flies_miles: p.crowFliesMiles,
-      label: `#${p.rank} ${p.plantName} (${Math.round(p.operatingMw || p.plannedMw)} MW)`,
-    },
-    geometry: {
-      type: "Point",
-      coordinates: [p.lon, p.lat],
-    },
-  }));
+    const features: Feature[] = plants.map((p) => ({
+      type: "Feature",
+      properties: {
+        rank: p.rank,
+        plant_id: p.plantId,
+        plant_name: p.plantName,
+        state: p.plantState,
+        operating_mw: p.operatingMw,
+        planned_mw: p.plannedMw,
+        status: p.plantStatus,
+        poi_substation: p.plantSubName,
+        grid_score: p.gridWeightedCost,
+        crow_flies_miles: p.crowFliesMiles,
+        label: `#${p.rank} ${p.plantName} (${Math.round(p.operatingMw || p.plannedMw)} MW)`,
+      },
+      geometry: {
+        type: "Point",
+        coordinates: [p.lon, p.lat],
+      },
+    }));
 
-  return {
-    datacenterId: opts.datacenterId,
-    datacenterName: dcResolved.datacenterName,
-    dcSubNodeId: dcResolved.subNodeId,
-    dcSubName: dcResolved.subName,
-    dcLinkMethod: dcResolved.linkMethod,
-    dcTieMiles: dcResolved.tieMiles,
-    dcLon: dcResolved.dcLon,
-    dcLat: dcResolved.dcLat,
-    plants,
-    plantFeatures: { type: "FeatureCollection", features },
-  };
+    const candidateResult: ReachablePlantsResult = {
+      datacenterId: opts.datacenterId,
+      datacenterName: dcResolved.datacenterName,
+      dcSubNodeId: dcResolved.subNodeId,
+      dcSubName: dcResolved.subName,
+      dcLinkMethod: dcResolved.linkMethod,
+      dcTieMiles: dcResolved.tieMiles,
+      dcLon: dcResolved.dcLon,
+      dcLat: dcResolved.dcLat,
+      plants,
+      plantFeatures: { type: "FeatureCollection", features },
+    };
+
+    if (plants.length > 0) {
+      return candidateResult;
+    }
+    if (!firstResult) {
+      firstResult = candidateResult;
+    }
+  }
+
+  return firstResult!;
 }
