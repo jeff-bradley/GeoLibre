@@ -8,7 +8,9 @@ import {
   getAssistantToolOwnerScope,
   unregisterAssistantToolsByOwner,
 } from "./assistant-tool-registry";
+import { unsubscribeTimelineByOwner } from "./time-slider-state";
 import { unregisterFileHandlersByOwner } from "./file-handler-registry";
+import { releasePluginDeckLayers } from "./plugin-deck-layer-release";
 import { unregisterFloatingPanelsByOwner } from "./floating-panel-registry";
 import { unregisterMenuContributionsByOwner } from "./menu-contribution-registry";
 import { unregisterRightPanelsByOwner } from "./right-panel-registry";
@@ -24,8 +26,11 @@ import type {
   GeoLibrePlugin,
   GeoLibreMenuContribution,
   GeoLibreRightPanelRegistration,
+  GeoLibreTimelineState,
   GeoLibreToolbarMenu,
 } from "./types";
+
+const ownedMapProtocols = new Map<string, Set<() => void>>();
 
 /**
  * Drop the host-side registrations a plugin owns once it stops being active
@@ -34,12 +39,17 @@ import type {
  * cannot leave stale entries behind.
  */
 function releaseOwnedRegistrations(id: string): void {
+  // First, before any panel `onClose` hook below can run plugin code: a
+  // protocol registered from there belongs to a newer activation.
+  for (const dispose of ownedMapProtocols.get(id) ?? []) dispose();
   unregisterAssistantToolsByOwner(id);
   unregisterMenuContributionsByOwner(id);
   unregisterFileHandlersByOwner(id);
   unregisterToolbarMenusByOwner(id);
   unregisterRightPanelsByOwner(id);
   unregisterFloatingPanelsByOwner(id);
+  unsubscribeTimelineByOwner(id);
+  releasePluginDeckLayers(id);
 }
 
 export class PluginManager {
@@ -1044,7 +1054,12 @@ function scopeAppToPlugin(
     !activatePlugin &&
     !deactivatePlugin &&
     !app.credentials &&
-    !app.readAllowedFile
+    !app.readAllowedFile &&
+    !app.onTimelineChange &&
+    !app.setTimelineTime &&
+    !app.setTimelinePlaying &&
+    !app.setDeckLayers &&
+    !app.registerMapProtocol
   )
     return app;
 
@@ -1072,6 +1087,67 @@ function scopeAppToPlugin(
       scoped.registerAssistantGuidance = (text) =>
         toolScope.active ? registerGuidance(text, pluginId) : () => {};
     }
+  }
+
+  // A plugin that is no longer live (say a timer it never cleared) cannot move
+  // the shared timeline.
+  if (app.setTimelineTime) {
+    const moveTimeline = app.setTimelineTime;
+    scoped.setTimelineTime = (time) => (isLive?.() === false ? false : moveTimeline(time));
+  }
+  if (app.setTimelinePlaying) {
+    const setPlaying = app.setTimelinePlaying;
+    scoped.setTimelinePlaying = (playing) => (isLive?.() === false ? false : setPlaying(playing));
+  }
+  if (app.onTimelineChange) {
+    // Same host-side owner injection as registerToolbarMenu, so the host can
+    // drop a plugin's timeline listeners when it deactivates. A plugin that is
+    // not live gets a no-op unsubscribe instead of a stale subscription. The
+    // timeline is renderer-independent, so like the timeline writes this gates
+    // on liveness only, not on canAddControl's engine check.
+    const subscribe = app.onTimelineChange as (
+      listener: (state: GeoLibreTimelineState) => void,
+      ownerPluginId: string,
+    ) => () => void;
+    scoped.onTimelineChange = (listener) =>
+      isLive?.() === false ? () => {} : subscribe(listener, pluginId);
+  }
+
+  if (app.setDeckLayers) {
+    // Plugin deck layers go on the host's single shared interleaved overlay,
+    // keyed by plugin id so one plugin's list never replaces another's. Same
+    // host-side owner injection and liveness gate as menu contributions;
+    // releaseOwnedRegistrations clears a plugin's layers when it stops.
+    const setLayersWithOwner = app.setDeckLayers as (
+      layers: Parameters<NonNullable<GeoLibreAppAPI["setDeckLayers"]>>[0],
+      ownerPluginId: string,
+    ) => void;
+    scoped.setDeckLayers = (layers) => {
+      if (canAddControl?.() === false || isLive?.() === false) return;
+      setLayersWithOwner(layers, pluginId);
+    };
+  }
+
+  if (app.registerMapProtocol) {
+    // The protocol registry is renderer-independent, so like the timeline this
+    // gates on liveness only, not on canAddControl's engine check: a plugin
+    // that stays active through a renderer swap can still register.
+    const registerProtocol = app.registerMapProtocol;
+    scoped.registerMapProtocol = (scheme, load) => {
+      if (isLive?.() === false) {
+        throw new Error("Map protocols can only be registered by an active plugin.");
+      }
+      const release = registerProtocol(scheme, load);
+      const protocols = ownedMapProtocols.get(pluginId) ?? new Set<() => void>();
+      ownedMapProtocols.set(pluginId, protocols);
+      const dispose = () => {
+        if (!protocols.delete(dispose)) return;
+        if (protocols.size === 0) ownedMapProtocols.delete(pluginId);
+        release();
+      };
+      protocols.add(dispose);
+      return dispose;
+    };
   }
 
   if (app.credentials) {

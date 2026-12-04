@@ -8,6 +8,7 @@ import {
   createPointerElevationResolver,
   effectiveLayerRenderState,
   getActiveEllipsoid,
+  getGeoArrowColumnValue,
   IDENTIFY_ALL_LAYERS_ID,
   identifyAllIncludes,
   isDuckDBQueryLayer,
@@ -17,6 +18,7 @@ import {
   wantsHoverTooltip,
   NETCDF_IMAGE_SOURCE_KIND,
   resolveLayerCapabilities,
+  resolveLayerGeoArrow,
   resolvePopupMaxWidth,
   useAppStore,
   type GeoLibreLayer,
@@ -74,6 +76,7 @@ import {
 } from "./map-identify-lifecycle";
 import { applySelectionHighlight, resolveHighlightIds, selectionFitKey } from "./map-selection";
 import { createMapResizeScheduler } from "./map-resize";
+import { useBasemapLabelLanguage } from "./use-basemap-label-language";
 import { type MapDiagnosticEvent, summarizeDiagnosticTile } from "./map-diagnostic";
 import "maplibre-gl/dist/maplibre-gl.css";
 import "maplibre-gl-layer-control/style.css";
@@ -129,16 +132,56 @@ function createIdentifyMessagePopupElement(layerName: string, message: string): 
 
 function findFeatureId(layer: GeoLibreLayer, feature: maplibregl.MapGeoJSONFeature): string | null {
   if (feature.id != null) return String(feature.id);
-  if (!layer.geojson) return null;
-
   const properties = feature.properties ?? {};
   const propertyKeys = Object.keys(properties);
-  const index = layer.geojson.features.findIndex((candidate) => {
-    const candidateProperties = candidate.properties ?? {};
-    return propertyKeys.every((key) => candidateProperties[key] === properties[key]);
-  });
 
-  return index >= 0 ? String(layer.geojson.features[index].id ?? index) : null;
+  if (layer.geojson) {
+    const index = layer.geojson.features.findIndex((candidate) => {
+      const candidateProperties = candidate.properties ?? {};
+      return propertyKeys.every((key) => candidateProperties[key] === properties[key]);
+    });
+
+    return index >= 0 ? String(layer.geojson.features[index].id ?? index) : null;
+  }
+
+  const batch = resolveLayerGeoArrow(layer);
+  if (!batch) return null;
+  if (batch.columns) {
+    const colIndex = new Map<string, number>();
+    for (let i = 0; i < batch.columns.names.length; i++) {
+      colIndex.set(batch.columns.names[i], i);
+    }
+    const matchedCols = propertyKeys.map((key) => {
+      const idx = colIndex.get(key);
+      return [key, idx !== undefined ? batch.columns!.columns[idx] : undefined] as const;
+    });
+    for (let index = 0; index < batch.featureCount; index++) {
+      let matched = true;
+      for (let c = 0; c < matchedCols.length; c++) {
+        const [key, column] = matchedCols[c];
+        const value = column ? getGeoArrowColumnValue(column, index) : undefined;
+        if (value !== properties[key]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        const rawId = batch.featureIds ? batch.featureIds[index] : undefined;
+        return String(rawId ?? index);
+      }
+    }
+    return null;
+  }
+  if (batch.properties) {
+    for (let index = 0; index < batch.featureCount; index++) {
+      const candidateProperties = batch.properties[index] ?? {};
+      if (propertyKeys.every((key) => candidateProperties[key] === properties[key])) {
+        const rawId = batch.featureIds ? batch.featureIds[index] : undefined;
+        return String(rawId ?? index);
+      }
+    }
+  }
+  return null;
 }
 
 function recordFromUnknown(value: unknown): Record<string, unknown> | null {
@@ -238,6 +281,7 @@ export const MapCanvas = memo(function MapCanvas({
   const basemapVisible = useAppStore((s) => s.basemapVisible);
   const basemapOpacity = useAppStore((s) => s.basemapOpacity);
   const blankBackgroundColor = useAppStore((s) => s.blankBackgroundColor);
+  const basemapLabelLanguage = useBasemapLabelLanguage();
   const mapPreferences = useAppStore((s) => s.preferences.map);
   const mapView = useAppStore((s) => s.mapView);
   const layers = useAppStore((s) => s.layers);
@@ -478,6 +522,10 @@ export const MapCanvas = memo(function MapCanvas({
   useEffect(() => {
     controller.current?.setBasemapOpacity(basemapOpacity);
   }, [basemapOpacity]);
+
+  useEffect(() => {
+    controller.current?.setBasemapLabelLanguage(basemapLabelLanguage);
+  }, [basemapLabelLanguage]);
 
   useEffect(() => {
     controller.current?.setBlankBackgroundColor(blankBackgroundColor);

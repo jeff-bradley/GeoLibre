@@ -106,6 +106,8 @@ describe("app store undo history after the slice split", () => {
     const snapshot = partializeHistory(store());
     assert.equal("ui" in snapshot, false);
     assert.deepEqual(Object.keys(snapshot).sort(), [
+      "appParameters",
+      "basemapLabelLanguage",
       "basemapOpacity",
       "basemapStyleUrl",
       "basemapVisible",

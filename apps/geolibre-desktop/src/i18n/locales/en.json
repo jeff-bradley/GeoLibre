@@ -698,6 +698,10 @@
     "description": "Choose an OpenFreeMap or Protomaps background, a blank background, or a MapLibre style URL.",
     "descriptionNoProtomaps": "Choose an OpenFreeMap background, a blank background, or a MapLibre style URL.",
     "applyCustom": "Apply",
+    "labelLanguage": "Label language",
+    "labelLanguageAuto": "Interface language",
+    "labelLanguageStyle": "As in the basemap style",
+    "labelLanguageHint": "Place names on vector basemaps. Places without a name in this language keep the basemap's own label.",
     "invalidUrl": "Enter a valid HTTP or HTTPS style URL.",
     "sectionMoon": "The Moon",
     "sectionMars": "Mars",
@@ -3628,7 +3632,7 @@
       "openS3Browser": "Open the S3 browser at startup",
       "openS3BrowserHint": "Show the S3 browser panel each time GeoLibre starts. It stays open when you open a project.",
       "allowLiveMcp": "Allow AI agents to drive the map",
-      "allowLiveMcpHint": "Let the GeoLibre MCP server's live tools control this map. GeoLibre listens for them itself, so no Jupyter notebook or processing server is needed. Only programs on this computer that can read your user folder can connect.",
+      "allowLiveMcpHint": "Let the GeoLibre MCP server's live tools control this map, turn on installed plugins that offer assistant tools, and run those tools. GeoLibre listens for them itself, so no Jupyter notebook or processing server is needed. Only programs on this computer that can read your user folder can connect.",
       "defaultView": "Default map view",
       "defaultViewHint": "Set the center and zoom for the untitled workspace.",
       "longitude": "Center longitude",
@@ -4086,6 +4090,13 @@
         "usage": "Usage and connected apps",
         "revokeUnconfirmed": "Signed out here, but OpenAI didn't confirm ending the session. Disconnect GeoLibre in your ChatGPT settings to be sure.",
         "desktopOnly": "Sign in with ChatGPT is available in the GeoLibre desktop app."
+      },
+      "anthropic": {
+        "planTitle": "Using a Claude Pro or Max plan?",
+        "planDesktop": "Anthropic does not allow third-party apps to sign in with a Claude plan, so the in-app assistant requires an Anthropic API key. To drive the open map with your Claude plan instead, turn on \"Allow AI agents to drive the map\" in Settings → Startup and connect the GeoLibre MCP server from Claude Desktop or Claude Code.",
+        "planWeb": "Anthropic does not allow third-party apps to sign in with a Claude plan, so the in-app assistant requires an Anthropic API key. In the GeoLibre desktop app, you can drive the open map with your Claude plan from Claude Desktop or Claude Code using the GeoLibre MCP server.",
+        "openStartupSettings": "Open Startup settings",
+        "mcpDocs": "MCP setup guide"
       }
     },
     "geoEditor": {
@@ -4168,7 +4179,11 @@
         "cctvPreviews": "Snapshots on map",
         "cctvPreviewsAuto": "When zoomed in",
         "cctvPreviewsAlways": "Always",
-        "cctvPreviewsOff": "Off (markers only)"
+        "cctvPreviewsOff": "Off (markers only)",
+        "flightModels": "3D models",
+        "flightModelsOff": "Off (markers only)",
+        "flightModelsProximity": "Nearest",
+        "flightModelsAll": "All"
       },
       "loading": "Updating…",
       "updateFailed": "Update failed",
@@ -5419,6 +5434,7 @@
       "addedAsLayer_other": "Added {{count}} features to the map as \"{{name}}\".",
       "addAsQueryLayer": "Add as query layer",
       "addAsQueryLayerHint": "Add the result as a live layer that re-runs this SQL when refreshed",
+      "autoUpdateQueryLayer": "Auto-update",
       "addedAsQueryLayer_one": "Added {{count}} feature to the map as query layer \"{{name}}\". Refresh it from the Layers panel to re-run the SQL.",
       "addedAsQueryLayer_other": "Added {{count}} features to the map as query layer \"{{name}}\". Refresh it from the Layers panel to re-run the SQL.",
       "savedAs": "Saved {{label}} as {{name}}.",
@@ -6179,7 +6195,8 @@
     "download": "Download",
     "adding": "Adding {{asset}}…",
     "added": "Added {{asset}} to the map.",
-    "addUnsupported": "Only GeoTIFF/COG, GeoJSON, GeoParquet, PMTiles, Zarr, and COPC/LAZ/EPT point cloud assets can be added to the map",
+    "addUnsupported": "Only GeoTIFF/COG, GeoJSON, GeoParquet, Iceberg, PMTiles, Zarr, and COPC/LAZ/EPT point cloud assets can be added to the map",
+    "addIcebergUnsupported": "This GeoLibre host cannot add Iceberg tables",
     "addFailed": "Could not add asset",
     "addNoSourceLayers": "This archive lists no layers to draw",
     "addNoTarget": "This asset lists nothing to draw",
@@ -6195,6 +6212,7 @@
     "formatGeoJson": "GeoJSON",
     "formatPmtiles": "PMTiles",
     "formatParquet": "Parquet",
+    "formatIceberg": "Iceberg",
     "formatZarr": "Zarr",
     "formatPointCloud": "Point cloud",
     "formatUnknown": "Unknown format",
@@ -7324,7 +7342,12 @@
       "cancel": "Cancel",
       "cancelled": "Cancelled. Nothing was added to the map.",
       "outputPlaceholder": "Output will appear here.",
-      "resolutionRange": "Resolution (0-{{max}})"
+      "resolutionRange": "Resolution (0-{{max}})",
+      "keepLinked": "Keep linked (auto-update when inputs or controls change)",
+      "bindParameter": "Bind {{name}} to control",
+      "bindNone": "Fixed value",
+      "linkedSourceChanged": "Source layer changed while running \"{{tool}}\"; please re-run to create an up-to-date linked layer.",
+      "aoiClearedPassthrough": "AOI parameter is cleared; passing \"{{layer}}\" through \"{{tool}}\" unchanged."
     },
     "toolMeta": {
       "vector": {
@@ -11650,6 +11673,8 @@
     "removeLayerConfirmTitle": "Remove layer?",
     "removeLayerConfirmBody": "This removes {{name}} from the project and map.",
     "thisLayerFallback": "this layer",
+    "removeLayerDependents_one": "{{names}} is computed from it and will stop updating.",
+    "removeLayerDependents_other": "{{names}} are computed from it and will stop updating.",
     "refreshingAuto": "Auto refreshing…",
     "refreshing": "Refreshing…",
     "refreshVectorControlError": "Could not refresh this layer. Try re-opening the Add vector layer panel.",
@@ -13507,6 +13532,138 @@
       "invalidPadding": "Enter a padding percentage between 0 and {{max}}.",
       "invalidMaxFeatures": "Enter a positive whole number for max features, or leave it blank.",
       "exportFailed": "Could not export feature images."
+    }
+  },
+  "appControls": {
+    "title": "App Controls",
+    "updating": "Updating linked layers…",
+    "liveBadge_one": "{{count}} live",
+    "liveBadge_other": "{{count}} live",
+    "liveLayersHint_one": "{{count}} reactive layer updates automatically when inputs or controls change.",
+    "liveLayersHint_other": "{{count}} reactive layers update automatically when inputs or controls change.",
+    "resetDefaults": "Reset controls to defaults",
+    "addParameter": "Add parameter control",
+    "removeParameter": "Remove parameter",
+    "enabled": "Enabled",
+    "disabled": "Disabled",
+    "captureAoiView": "Use current map view",
+    "updateAoiView": "Update from map view",
+    "clearAoi": "Clear",
+    "labelPlaceholder": "e.g. Buffer Radius",
+    "idPlaceholder": "e.g. buffer_km",
+    "typeLabel": "Control type",
+    "optionsPlaceholder": "e.g. km, miles",
+    "fields": {
+      "label": "Label",
+      "id": "ID (optional)",
+      "options": "Options (comma-separated)",
+      "min": "Min",
+      "max": "Max",
+      "step": "Step",
+      "unit": "Unit",
+      "default": "Default"
+    },
+    "startDateLabel": "Start date",
+    "endDateLabel": "End date",
+    "dateStartLabel": "{{label}} start",
+    "dateEndLabel": "{{label}} end",
+    "create": "Create",
+    "emptyHint": "Add sliders, dropdowns, toggles, date ranges, or AOI controls to build a reactive map app.",
+    "types": {
+      "number": "Number slider",
+      "select": "Dropdown",
+      "boolean": "Toggle",
+      "dateRange": "Date range",
+      "aoi": "Area of interest"
+    },
+    "errorLabelRequired": "Enter a label for the parameter.",
+    "errorInvalidId": "ID must start with a letter or underscore and use letters, digits, underscores, or hyphens.",
+    "errorDuplicateId": "Parameter \"{{id}}\" already exists.",
+    "errorInvalidRange": "Max must be greater than or equal to Min.",
+    "errorOptionsRequired": "Enter at least one option.",
+    "errorDatesRequired": "Enter both start and end dates.",
+    "errorDateOrder": "End date must be on or after start date.",
+    "errors": {
+      "noDerivation": "Layer \"{{layer}}\" has no reactive derivation.",
+      "unknownTool": "Unknown vector tool \"{{tool}}\".",
+      "sqlNoGeometry": "SQL derivation for \"{{layer}}\" did not return a geometry column.",
+      "sqlRemoteDisallowed": "Reactive SQL derivation for \"{{layer}}\" cannot access external files or remote URLs automatically.",
+      "sqlInputsChanged": "Parameters or source layers changed while refreshing the query. Please click Add as query layer again.",
+      "modelNotFound": "Model \"{{model}}\" not found for reactive layer \"{{layer}}\".",
+      "modelUnsupportedProvider": "Reactive model execution only supports vector tools (got {{provider}}).",
+      "modelMissingOutput": "Model \"{{model}}\" did not emit output \"{{output}}\".",
+      "modelFailed": "{{message}}",
+      "unsupportedDerivation": "Unsupported layer derivation kind.",
+      "upstreamFailed": "Skipped because upstream layer \"{{upstream}}\" failed.",
+      "missingInputLayer": "An input layer of \"{{layer}}\" is no longer in the project.",
+      "circularDependency": "Circular reactive dependency detected.",
+      "blockedByCycle": "Blocked by an upstream circular reactive dependency."
+    }
+  },
+  "workspaceModes": {
+    "switcherAriaLabel": "Switch workspace mode",
+    "switcherTitle": "Switch workspace mode",
+    "switcherDefault": "Workspace",
+    "menuHeading": "Workspace modes",
+    "commandGroup": "Workspace",
+    "switchCommand": "Switch workspace: {{mode}}",
+    "explorer": {
+      "label": "Explorer",
+      "description": "Clean map canvas with essential file and web-layer controls."
+    },
+    "analyst": {
+      "label": "Analyst",
+      "description": "SQL, spatial processing, cloud tables, and attribute workflows."
+    },
+    "cartographer": {
+      "label": "Cartographer",
+      "description": "Symbology, labels, print layouts, and story maps."
+    },
+    "threeDRemoteSensing": {
+      "label": "3D & remote sensing",
+      "description": "COGs, Zarr, STAC, LiDAR, 3D tiles, and terrain analysis."
+    },
+    "field": {
+      "label": "Field",
+      "description": "GPS tracks, geotagged photos, offline tiles, and compact panels."
+    },
+    "developer": {
+      "label": "Developer",
+      "description": "Full toolset with diagnostics, plugins, and all data sources."
+    }
+  },
+  "smartDropCard": {
+    "ariaLabel": "Auto-cartography summary and quick style controls",
+    "summaryLine": "{{features}} · {{fields}} · {{geometry}}",
+    "featureCount_one": "{{count}} feature",
+    "featureCount_other": "{{count}} features",
+    "fieldCount_one": "{{count}} field",
+    "fieldCount_other": "{{count}} fields",
+    "dismiss": "Dismiss summary",
+    "opacity": "Opacity",
+    "pointSize": "Point size",
+    "strokeWidth": "Stroke width",
+    "colorRamp": "Color ramp",
+    "labels": "Labels",
+    "reset": "Reset",
+    "modes": {
+      "single": "Single",
+      "categorized": "Categorized",
+      "graduated": "Graduated",
+      "heatmap": "Heatmap"
+    },
+    "geometry": {
+      "point": "points",
+      "line": "lines",
+      "polygon": "polygons",
+      "mixed": "mixed geometries"
+    },
+    "ramps": {
+      "viridis": "Viridis",
+      "plasma": "Plasma",
+      "blues": "Blues",
+      "rdbu": "RdBu",
+      "spectral": "Spectral"
     }
   }
 }

@@ -96,6 +96,7 @@ import { LayerPanel } from "../panels/LayerPanel";
 import { useLayerRefresh } from "../panels/layer-panel/useLayerRefresh";
 import { ViewerLayerPanel } from "../panels/ViewerLayerPanel";
 import { FloatingPanels } from "../panels/FloatingPanels";
+import { SmartDropSummaryCard } from "../map/SmartDropSummaryCard";
 import { DeferredPluginPanels } from "../panels/DeferredPluginPanels";
 import { PluginRightPanel } from "../panels/PluginRightPanel";
 import { StylePanel } from "../panels/StylePanel";
@@ -163,6 +164,7 @@ import { useRightPanelHost } from "../../hooks/desktop-shell/useRightPanelHost";
 import { useTileProtocols } from "../../hooks/desktop-shell/useTileProtocols";
 import { useTranslatedPluginLabels } from "../../hooks/desktop-shell/useTranslatedPluginLabels";
 import { useViewerPluginGuard } from "../../hooks/desktop-shell/useViewerPluginGuard";
+import { useReactiveDataflow } from "../../hooks/desktop-shell/useReactiveDataflow";
 
 interface DesktopShellProps {
   layoutOptions: LayoutOptions;
@@ -195,6 +197,7 @@ export function DesktopShell({
   const mapControllerRef = useRef<MapEngine | null>(null);
 
   useDataUrlFit(dataUrlLoadState, mapControllerRef);
+  useReactiveDataflow(mapControllerRef);
 
   const projectHistory = useProjectHistory(mapControllerRef);
   const [projectHistoryOpen, setProjectHistoryOpen] = useState(false);
@@ -447,6 +450,7 @@ export function DesktopShell({
     setDropError,
     setDropMessage,
     setCrsWarning,
+    viewer: layoutOptions.viewer,
     t,
   });
   const { handleDragEnter, handleDragLeave, handleDragOver, handleDrop, isDraggingFiles } =
@@ -865,6 +869,7 @@ export function DesktopShell({
               displayName={t("shell.section.pluginFloatingPanels")}
             >
               <FloatingPanels mobileSheet={mobileShell} />
+              {!layoutOptions.viewer ? <SmartDropSummaryCard /> : null}
             </SectionErrorBoundary>
             {/* Mounted inside the map area (like FloatingPanels) so the canvas
               floats over the map and drag-clamps to it, not to the whole

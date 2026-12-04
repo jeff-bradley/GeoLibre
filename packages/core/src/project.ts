@@ -5,6 +5,8 @@ import { normalizeCesiumBasemap } from "./cesium-imagery";
 import { parseCesiumIonAssetId } from "./cesium-ion";
 import { redactUrlCredentials } from "./credentials";
 import { isFetchedGeoJson } from "./remote-geojson";
+import { materializeLayerGeoJson } from "./vector-dataset-store";
+import { normalizeAppParameters, normalizeLayerDerivation } from "./reactive-dataflow";
 import { normalizeStoryChapterDurationSeconds } from "./storymap-duration";
 import { v4 as uuidv4 } from "uuid";
 import {
@@ -20,6 +22,7 @@ import {
   MAX_MAP_GRID_DIM,
   MIN_DASHBOARD_COLUMNS,
   PROJECT_VERSION,
+  type AppParameter,
   type DashboardWidget,
   type ProjectBookmark,
   type ProjectBookmarkGroup,
@@ -85,6 +88,10 @@ import {
 import { getEllipsoid } from "./ellipsoids";
 import { scrubSecondaryPaneLayerVisibility, scrubStorymapLayerRefs } from "./store/layer-removal";
 import { normalizeGeocodingLocator } from "./geocoding";
+import {
+  DEFAULT_BASEMAP_LABEL_LANGUAGE,
+  normalizeBasemapLabelLanguage,
+} from "./basemap-label-language";
 import {
   scrubWidgetsForRemovedLayers,
   scrubCommentsForRemovedLayers,
@@ -390,25 +397,32 @@ function* serializeProjectWithLayerCacheSteps(
   cache: ProjectLayerSerializationCache,
 ): Generator<void, string, void> {
   if (layerSources.length !== project.layers.length) return serializeProject(project);
-  const layers = project.layers.map(portableLayer);
   // Presets are keyed by layer object, so a record listed twice would get one
   // index's text in both places. The store never does that; bypass if it does.
-  if (new Set(layers).size !== layers.length) return serializeProject(project);
+  if (new Set(project.layers).size !== project.layers.length) return serializeProject(project);
+  const layers: GeoLibreLayer[] = new Array(project.layers.length);
   const presets = new Map<object, string>();
-  for (let index = 0; index < layers.length; index += 1) {
-    const layer = layers[index];
+  for (let index = 0; index < project.layers.length; index += 1) {
+    const rawLayer = project.layers[index];
     const source = layerSources[index];
     const cached = cache.get(source);
     // The layer is serialized under its array index as the key (a `toJSON`
     // hook would see it), so text is reused only at the index it was built for.
+    // Check the cache BEFORE calling `portableLayer` so cache hits on
+    // out-of-store dataset-backed layers never materialize GeoJSON.
     let text = cached?.index === index ? cached.text : undefined;
-    if (text === undefined) {
+    if (text !== undefined) {
+      layers[index] = rawLayer;
+      presets.set(rawLayer, text);
+    } else {
+      const portable = portableLayer(rawLayer);
+      layers[index] = portable;
       // Depth 2: the root object is depth 0 and its `layers` array depth 1.
-      text = serializeProjectValue(layer, 2, String(index), new Set()) ?? "null";
+      text = serializeProjectValue(portable, 2, String(index), new Set()) ?? "null";
       cache.set(source, { index, text });
+      presets.set(portable, text);
       yield;
     }
-    presets.set(layer, text);
   }
   return serializeProjectValue({ ...project, layers }, 0, "", new Set(), presets) ?? "null";
 }
@@ -460,6 +474,7 @@ export function parseProject(json: string): GeoLibreProject {
   const basemapVisible = data.basemapVisible ?? true;
   const basemapOpacity = clampOpacity(data.basemapOpacity, 1);
   const blankBackgroundColor = normalizeBlankBackgroundColor(data.blankBackgroundColor);
+  const basemapLabelLanguage = normalizeBasemapLabelLanguage(data.basemapLabelLanguage);
   // Secondary panes already go through normalizeMapViewState; the primary
   // camera must too so a hand-edited project cannot store an out-of-range
   // view that MapLibre would silently clamp, leaving saved state wrong.
@@ -480,6 +495,7 @@ export function parseProject(json: string): GeoLibreProject {
     basemapVisible,
     basemapOpacity,
     blankBackgroundColor,
+    ...(basemapLabelLanguage !== DEFAULT_BASEMAP_LABEL_LANGUAGE ? { basemapLabelLanguage } : {}),
     layers,
     ...(selectedLayerId !== undefined ? { selectedLayerId } : {}),
     ...(layerGroups.length > 0 ? { layerGroups } : {}),
@@ -493,6 +509,7 @@ export function parseProject(json: string): GeoLibreProject {
     processingHistory: normalizeProcessingHistory(data.processingHistory) ?? undefined,
     obia: normalizeObiaWorkbench(data.obia) ?? undefined,
     widgets: normalizeWidgets(data.widgets) ?? undefined,
+    appParameters: normalizeAppParameters(data.appParameters) ?? undefined,
     ...bookmarkFields(data.bookmarks, data.bookmarkGroups),
     ...(data.dashboardColumns === undefined
       ? {}
@@ -1982,9 +1999,16 @@ function withoutZarrHeaders(layer: GeoLibreLayer): GeoLibreLayer {
 }
 
 function withoutRuntimeGeoArrow(layer: GeoLibreLayer): GeoLibreLayer {
-  if (layer.geoarrow === undefined) return layer;
-  const { geoarrow: _geoarrow, ...rest } = layer;
-  return rest;
+  if (layer.geoarrow === undefined && layer.datasetId === undefined) return layer;
+  const skipMaterialize =
+    layer.geojson !== undefined ||
+    layer.metadata.localFileReloadable === true ||
+    layer.metadata.transientGeojson === true ||
+    (layer.metadata.externalNativeLayer === true &&
+      (hasRestorableSourceUrl(layer) || layer.metadata.sourceKind === "maplibre-gl-vector"));
+  const materialized = skipMaterialize ? layer.geojson : materializeLayerGeoJson(layer);
+  const { geoarrow: _geoarrow, datasetId: _datasetId, ...rest } = layer;
+  return materialized && rest.geojson === undefined ? { ...rest, geojson: materialized } : rest;
 }
 
 /**
@@ -2071,7 +2095,9 @@ function normalizeLayer(layer: GeoLibreLayer): GeoLibreLayer {
     savedView: rawSavedView,
     filterExpression: rawFilterExpression,
     descriptiveMetadata: rawDescriptiveMetadata,
+    derivation: rawDerivation,
     geoarrow: _rawGeoarrow,
+    datasetId: _rawDatasetId,
     ...rest
   } = layer;
   const capabilities = normalizeLayerCapabilities(rawCapabilities);
@@ -2081,6 +2107,7 @@ function normalizeLayer(layer: GeoLibreLayer): GeoLibreLayer {
   // Same split for the user-authored catalog metadata: a block that cleans to
   // nothing (every field blank) is dropped rather than round-tripped.
   const descriptiveMetadata = normalizeLayerDescriptiveMetadata(rawDescriptiveMetadata);
+  const derivation = normalizeLayerDerivation(rawDerivation);
   const filterExpression =
     Array.isArray(rawFilterExpression) &&
     rawFilterExpression.length > 0 &&
@@ -2114,6 +2141,7 @@ function normalizeLayer(layer: GeoLibreLayer): GeoLibreLayer {
     ...(savedView ? { savedView } : {}),
     ...(filterExpression ? { filterExpression } : {}),
     ...(descriptiveMetadata ? { descriptiveMetadata } : {}),
+    ...(derivation ? { derivation } : {}),
   };
 }
 
@@ -2218,6 +2246,7 @@ export function projectFromStore(state: {
   basemapVisible: boolean;
   basemapOpacity: number;
   blankBackgroundColor?: string | null;
+  basemapLabelLanguage?: string;
   layers: GeoLibreLayer[];
   selectedLayerId?: string | null;
   layerGroups?: LayerGroup[];
@@ -2230,6 +2259,7 @@ export function projectFromStore(state: {
   processingHistory?: ProcessingRun[] | null;
   obia?: Record<string, unknown> | null;
   widgets?: DashboardWidget[] | null;
+  appParameters?: AppParameter[] | null;
   bookmarks?: ProjectBookmark[] | null;
   bookmarkGroups?: ProjectBookmarkGroup[] | null;
   dashboardColumns?: number;
@@ -2259,6 +2289,7 @@ export function projectFromStore(state: {
   const processingHistory = normalizeProcessingHistory(state.processingHistory);
   const obia = normalizeObiaWorkbench(state.obia);
   const widgets = normalizeWidgets(state.widgets);
+  const appParameters = normalizeAppParameters(state.appParameters);
   const comments = normalizeProjectComments(state.comments);
   const interaction = normalizeProjectInteraction(state.interaction);
   // Persist a non-default column count only; a default-layout dashboard (or a
@@ -2296,6 +2327,9 @@ export function projectFromStore(state: {
     basemapVisible: state.basemapVisible,
     basemapOpacity: state.basemapOpacity,
     ...(state.blankBackgroundColor ? { blankBackgroundColor: state.blankBackgroundColor } : {}),
+    ...(state.basemapLabelLanguage && state.basemapLabelLanguage !== DEFAULT_BASEMAP_LABEL_LANGUAGE
+      ? { basemapLabelLanguage: state.basemapLabelLanguage }
+      : {}),
     layers: layers.map(prepareLayerForSave),
     ...(selectedLayerId !== undefined ? { selectedLayerId } : {}),
     ...(layerGroups.length > 0 ? { layerGroups } : {}),
@@ -2309,6 +2343,7 @@ export function projectFromStore(state: {
     ...(processingHistory ? { processingHistory } : {}),
     ...(obia ? { obia } : {}),
     ...(widgets ? { widgets } : {}),
+    ...(appParameters ? { appParameters } : {}),
     ...bookmarkFields(state.bookmarks, state.bookmarkGroups),
     ...(dashboardColumns !== DEFAULT_DASHBOARD_COLUMNS ? { dashboardColumns } : {}),
     ...(persistGrid
@@ -2646,6 +2681,7 @@ export function applyProjectToStore(project: GeoLibreProject): {
   basemapVisible: boolean;
   basemapOpacity: number;
   blankBackgroundColor: string | null;
+  basemapLabelLanguage: string;
   layers: GeoLibreLayer[];
   layerGroups: LayerGroup[];
   preferences: ProjectPreferences;
@@ -2657,6 +2693,7 @@ export function applyProjectToStore(project: GeoLibreProject): {
   processingHistory: ProcessingRun[];
   obiaWorkbench: Record<string, unknown> | null;
   widgets: DashboardWidget[];
+  appParameters: AppParameter[];
   bookmarks: ProjectBookmark[];
   bookmarkGroups: ProjectBookmarkGroup[];
   dashboardColumns: number;
@@ -2689,6 +2726,7 @@ export function applyProjectToStore(project: GeoLibreProject): {
   const basemapVisible = project.basemapVisible ?? true;
   const basemapOpacity = clampOpacity(project.basemapOpacity, 1);
   const blankBackgroundColor = normalizeBlankBackgroundColor(project.blankBackgroundColor);
+  const basemapLabelLanguage = normalizeBasemapLabelLanguage(project.basemapLabelLanguage);
   // Reconcile the (possibly hand-edited or programmatic) grid so the store's
   // invariant `secondaryMapViews.length === rows * cols - 1` always holds.
   const mapView = normalizeMapViewState(project.mapView);
@@ -2764,6 +2802,7 @@ export function applyProjectToStore(project: GeoLibreProject): {
     basemapVisible,
     basemapOpacity,
     blankBackgroundColor,
+    basemapLabelLanguage,
     layers: normalizedLayers,
     layerGroups,
     preferences: normalizeProjectPreferences(project.preferences),
@@ -2775,6 +2814,7 @@ export function applyProjectToStore(project: GeoLibreProject): {
     processingHistory: normalizeProcessingHistory(project.processingHistory) ?? [],
     obiaWorkbench: normalizeObiaWorkbench(project.obia),
     widgets: scrubbedWidgets,
+    appParameters: normalizeAppParameters(project.appParameters) ?? [],
     bookmarkGroups,
     bookmarks: normalizeBookmarks(project.bookmarks, bookmarkGroups),
     dashboardColumns: normalizeDashboardColumns(project.dashboardColumns),

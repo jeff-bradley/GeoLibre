@@ -15,7 +15,7 @@ import type {
 } from "@carbonplan/zarr-layer";
 import type { CesiumSceneHandle } from "@geolibre/map";
 import type { Feature, FeatureCollection, Geometry } from "geojson";
-import type { IControl, Map as MapLibreMap } from "maplibre-gl";
+import type { AddProtocolAction, IControl, Map as MapLibreMap } from "maplibre-gl";
 import type { OvertureTheme } from "maplibre-gl-overture-maps";
 import type * as Proj4 from "proj4";
 import type { TemporalLayerAdapter } from "./plugins/temporal-layers";
@@ -388,6 +388,24 @@ export interface GeoLibreCogLayerOptions {
 }
 
 /**
+ * Options for {@link GeoLibreAppAPI.addIcebergLayer}: an Iceberg table read through the host's
+ * DuckDB `iceberg` reader and added as a vector layer.
+ */
+export interface GeoLibreIcebergLayerOptions {
+  /** Name shown in the Layers panel. Defaults to the table name derived from the URL. */
+  name?: string;
+  /** Maximum rows to read (default 5,000; clamped by the host). */
+  rowLimit?: number;
+  /**
+   * Fly the map to the layer once it loads. Defaults to the project's "Zoom to newly added
+   * layers" preference; an explicit value overrides it.
+   */
+  zoomTo?: boolean;
+  /** Abandon the load: no layer is added once this aborts, and the call rejects. */
+  signal?: AbortSignal;
+}
+
+/**
  * Options for {@link GeoLibreAppAPI.addPointCloudLayer}: a LAS/LAZ/COPC file or
  * an EPT dataset rendered by the host's own LiDAR layer.
  */
@@ -490,6 +508,20 @@ export interface GeoLibreFileDialogOptions {
    * which already let the user choose the name.
    */
   promptName?: boolean;
+}
+
+/** The Time Slider's position, as plain values (see {@link GeoLibreAppAPI.getTimelineState}). */
+export interface GeoLibreTimelineState {
+  /** The marker position. */
+  time: Date;
+  /** Inclusive start of the range. */
+  start: Date;
+  /** Inclusive end of the range. */
+  end: Date;
+  /** Whether playback is running. */
+  playing: boolean;
+  /** The active step unit: "second", "minute", "hour", "day", "month" or "year". */
+  granularity: string;
 }
 
 /**
@@ -854,26 +886,32 @@ export interface GeoLibreAppAPI {
   /**
    * Send headers with a tile layer's tile and TileJSON requests (any layer with
    * a tile URL or TileJSON URL, from {@link addVectorTileLayer},
-   * {@link addTileLayer}, or Add Data), replacing those set before; `null`
-   * stops sending them. Use it to refresh a token without reloading the layer:
-   * the next tile request carries the new value. Headers are held in memory,
-   * never saved with the project, and dropped when another project opens.
-   * Only MapLibre maps send them. Returns false when there is no such layer or
-   * it has no tile URL; throws on an invalid header. Typed optional for
+   * {@link addTileLayer}, or Add Data), or with a remote PMTiles archive's
+   * range requests (from Add Data), replacing those set before; `null` stops
+   * sending them. Use it to refresh a token without reloading the layer: the
+   * next request carries the new value. Headers are held in memory, never
+   * saved with the project, and dropped when another project opens. Only
+   * MapLibre maps send them with tile and TileJSON requests; MapLibre, Cesium
+   * and ArcGIS all send them with PMTiles reads. Returns false when there is
+   * no such layer or it has no tile URL or remote archive; throws on an
+   * invalid header. Typed optional for
    * forward-compatibility, so call it with optional chaining.
    */
   setLayerRequestHeaders?: (layerId: string, headers: Record<string, string> | null) => boolean;
   /**
-   * Send headers with every tile and TileJSON request whose URL starts with
-   * `urlPrefix`, replacing those set for that prefix before; `null` stops
-   * sending them. For a source the plugin adds to the map itself with
-   * {@link getMap} and does not mirror into the layer store, which has no
-   * layer for {@link setLayerRequestHeaders} to name. `urlPrefix` needs a
-   * fixed host and the start of a path (a tile template is cut at its first
-   * `{`). Headers are held in memory and never saved; they stay until the
-   * plugin clears them, so clear them in `deactivate`. Only MapLibre maps send
-   * them. Throws on an unscoped prefix or an invalid header. Typed optional
-   * for forward-compatibility, so call it with optional chaining.
+   * Send headers with every tile and TileJSON request, and every remote
+   * PMTiles archive read, whose URL starts with `urlPrefix`, replacing those
+   * set for that prefix before; `null` stops sending them. For a source the
+   * plugin adds to the map itself with {@link getMap} and does not mirror into
+   * the layer store, which has no layer for {@link setLayerRequestHeaders} to
+   * name. `urlPrefix` needs a fixed host and the start of a path (a tile
+   * template is cut at its first `{`). Headers are held in memory and never
+   * saved; they stay until the plugin clears them, so clear them in
+   * `deactivate`. Only MapLibre maps send them with tile and TileJSON
+   * requests; PMTiles reads carry them on every renderer but Mapbox, which
+   * reads a vector archive itself. Throws on an unscoped prefix or an invalid
+   * header. Typed optional for forward-compatibility, so call it with
+   * optional chaining.
    */
   setUrlRequestHeaders?: (urlPrefix: string, headers: Record<string, string> | null) => void;
   /**
@@ -994,6 +1032,38 @@ export interface GeoLibreAppAPI {
    * {@link registerTemporalLayer}. Removing the layer does this too.
    */
   unregisterTemporalLayer?: (layerId: string) => void;
+  /**
+   * The Time Slider's current position, range, granularity and play state, or
+   * null while the Time Slider dock is not open. Values are plain copies; mutate
+   * the timeline with {@link setTimelineTime} and {@link setTimelinePlaying}.
+   * Typed optional for forward-compatibility, so call it with optional chaining.
+   */
+  getTimelineState?: () => GeoLibreTimelineState | null;
+  /**
+   * Follow the Time Slider: `listener` is called after every change of marker,
+   * range, granularity or play state (once per change, including each playback
+   * step) while the dock is open, and again with the new state whenever the
+   * dock opens or is replaced (for example on a project load). Dock edits that
+   * leave those values alone (speed, theme, panel layout) do not call it.
+   * Returns an unsubscribe function; the host also drops the subscription when
+   * the plugin deactivates. Subscribing does not open the dock and does not
+   * call the listener; read {@link getTimelineState} for the initial value.
+   * Typed optional for forward-compatibility.
+   */
+  onTimelineChange?: (listener: (state: GeoLibreTimelineState) => void) => () => void;
+  /**
+   * Move the Time Slider marker to `time`, clamped to the range and snapped to
+   * the nearest step. Returns false, changing nothing, when the dock is not open
+   * or `time` is not a valid date. Does not open the dock. Typed optional for
+   * forward-compatibility.
+   */
+  setTimelineTime?: (time: Date) => boolean;
+  /**
+   * Start (`true`) or pause (`false`) Time Slider playback. Returns false when
+   * the dock is not open. Does not open the dock. Typed optional for
+   * forward-compatibility.
+   */
+  setTimelinePlaying?: (playing: boolean) => boolean;
   getActiveBasemap: () => string;
   /**
    * The style layer ids the active basemap contributes, in paint order.
@@ -1115,6 +1185,15 @@ export interface GeoLibreAppAPI {
     source: string | File | ArrayBuffer | Uint8Array,
     options?: GeoLibrePointCloudLayerOptions,
   ) => Promise<string>;
+  /**
+   * Add an Apache Iceberg table as a vector layer, read through the host's own Iceberg
+   * reader (DuckDB `iceberg` + `spatial`) exactly like Add Data → Iceberg in table mode.
+   * `url` is the table's metadata JSON (a STAC `application/vnd.apache.iceberg+json` asset).
+   * Rows are capped by `rowLimit` and the layer is a snapshot, never refreshed on a timer.
+   * Resolves with the new layer's id; rejects when the table cannot be read or has no
+   * geometry column. Typed optional for forward-compatibility.
+   */
+  addIcebergLayer?: (url: string, options?: GeoLibreIcebergLayerOptions) => Promise<string>;
   /**
    * Ask the user for a folder to save several downloads into, for
    * {@link downloadRemoteFile}'s `"folder"` target. Resolves null when the user
@@ -1264,6 +1343,14 @@ export interface GeoLibreAppAPI {
    */
   getViewBounds?: () => [number, number, number, number] | null;
   getMap?: () => MapLibreMap | null;
+  /**
+   * Register a custom URL scheme in the host's MapLibre protocol registry,
+   * which the Cesium and ArcGIS renderers also read tiles through (Mapbox does
+   * not). Returns an idempotent disposer. GeoLibre also releases it when the
+   * plugin stops. Use a plugin-specific scheme and honour MapLibre's abort
+   * signal.
+   */
+  registerMapProtocol?: (scheme: string, load: AddProtocolAction) => () => void;
   /** Active primary renderer, including while its canvas is being replaced. */
   getMapRenderer?: () => MapRendererKind;
   /**
@@ -1487,6 +1574,25 @@ export interface GeoLibreAppAPI {
    * deck.gl, so plugins should still call it with optional chaining.
    */
   getDeckGL?: () => Promise<GeoLibreDeckGL>;
+  /**
+   * Set (or clear, with `[]`) this plugin's deck.gl layers on the host's single
+   * shared interleaved overlay, so they draw in the map's depth buffer together
+   * with Google 3D Tiles, COG rasters and the Deck.gl layers GeoLibre renders
+   * itself. Build the layers from the modules {@link getDeckGL} returns.
+   *
+   * Each call replaces the plugin's previous list, so animate by calling it
+   * again with updated layers. The layers draw after the built-in producers, in
+   * the order given, and are removed when the plugin deactivates. The host
+   * injects the owner: a plugin can only change its own layers, and calls from a
+   * plugin that is not active are ignored. Where the renderer cannot host an
+   * interleaved overlay the layers are kept but nothing is drawn.
+   *
+   * Do not create your own
+   * `mapbox.MapboxOverlay` with `interleaved: true`: deck.gl keeps one
+   * interleaved Deck per map, so a second one makes other layers vanish. Typed
+   * optional for forward-compatibility, so call it with optional chaining.
+   */
+  setDeckLayers?: (layers: import("@deck.gl/core").Layer[]) => void;
   /**
    * Resolve GeoLibre's own `maplibre-gl-raster` module so an external plugin can
    * render Cloud-Optimized GeoTIFFs through the host's instance instead of
@@ -2123,6 +2229,28 @@ export interface GeoLibrePlugin {
  */
 export type GeoLibrePluginCapability = "network" | "filesystem" | "sidecar" | "mapWrite" | "ui";
 
+/** Execution isolation mode for external plugins. */
+export type GeoLibrePluginRuntimeMode = "host" | "worker" | "iframe";
+
+/** Fine-grained runtime-enforced permissions for sandboxed external plugins. */
+export type GeoLibreSandboxCapability =
+  | "mapRead"
+  | "mapWrite"
+  | "layersRead"
+  | "layersWrite"
+  | "ui"
+  | "network"
+  | "storage";
+
+/** Explicit permission manifest enforced by the sandboxed plugin host. */
+export interface GeoLibrePluginPermissionManifest {
+  capabilities: GeoLibreSandboxCapability[];
+  /** Optional HTTPS hostnames allowed for proxied `network` requests. */
+  allowedHosts?: string[];
+  /** Maximum declarative UI nodes per render update (default 250). */
+  maxUiNodes?: number;
+}
+
 export interface GeoLibreExternalPluginManifest {
   id: string;
   name: string;
@@ -2130,6 +2258,18 @@ export interface GeoLibreExternalPluginManifest {
   entry: string;
   description?: string;
   style?: string;
+  /**
+   * Execution runtime isolation mode. `"worker"` runs the plugin inside an
+   * isolated Web Worker and `"iframe"` runs it inside a `<iframe sandbox="allow-scripts">`
+   * with strict CSP and declarative UI messaging instead of host-context `blob:`
+   * script execution. Defaults to `"host"` for legacy manifests.
+   */
+  runtime?: GeoLibrePluginRuntimeMode;
+  /**
+   * Explicit capability-based permission manifest enforced at runtime when the
+   * plugin runs inside `"worker"` or `"iframe"` isolation.
+   */
+  permissions?: GeoLibrePluginPermissionManifest;
   /**
    * Renderers this plugin supports. Defaults to `["maplibre"]`.
    */

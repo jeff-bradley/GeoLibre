@@ -37,6 +37,7 @@ import type {
   GeoLibreEditSessionChange,
   GeoLibreExternalNativeLayerRegistration,
   GeoLibreFileDialogOptions,
+  GeoLibreIcebergLayerOptions,
   GeoLibrePointCloudLayerOptions,
   GeoLibreRasterWindowOptions,
   GeoLibreTileLayerOptions,
@@ -85,9 +86,11 @@ import { createPluginLayerStyleActions } from "./plugin-layer-style";
 import { createPluginLayerVisibilityActions } from "./plugin-layer-visibility";
 import { createPluginLocaleApi, type PluginLocaleI18n } from "./plugin-locale";
 import { createPluginMapCrsApi } from "./plugin-map-crs";
+import { registerPluginMapProtocol } from "./plugin-map-protocol";
 import { createPluginHttpSend, createPluginNativeFetch } from "./plugin-native-fetch";
 import { authorizeInPopup, getPluginOAuthRedirectUri } from "./plugin-oauth";
 import { openProjectFromUrlForPlugin } from "./plugin-open-project";
+import { addPluginIcebergLayer } from "./plugin-iceberg-layer";
 import { addPluginPointCloudLayer } from "./plugin-point-cloud-layer";
 import {
   clearLayerRequestHeaders,
@@ -170,6 +173,21 @@ export interface AppApiHost extends Pick<
   | "addLidarLayerFromUrl"
   | "addLidarLayerFromBytes"
 > {
+  /** The Time Slider calls behind the plugin API's timeline methods. */
+  getTimelineState: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["getTimelineState"]>;
+  /** Takes the owner plugin id as a trailing argument, which the plugin manager's scope injects. */
+  onTimelineChange: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["onTimelineChange"]>;
+  setTimelineTime: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setTimelineTime"]>;
+  setTimelinePlaying: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setTimelinePlaying"]>;
+  /**
+   * Sets one plugin's layers on the shared interleaved deck.gl overlay (see
+   * `plugins/shared-deck-overlay`), creating the overlay through `app` on first use.
+   */
+  setPluginDeckLayers: (
+    app: GeoLibrePlugins.GeoLibreAppAPI,
+    ownerPluginId: string,
+    layers: Parameters<NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setDeckLayers"]>>[0],
+  ) => void;
   /** Metadata needed to decide whether the edit session supports the engine. */
   maplibreGeoEditorPlugin: Parameters<PluginsModule["isPluginEngineSupported"]>[0];
   /** The shared plugin manager, for `activatePlugin`/`deactivatePlugin`. */
@@ -630,6 +648,8 @@ export function createAppAPI(
       source: string | File | ArrayBuffer | Uint8Array,
       options?: GeoLibrePointCloudLayerOptions,
     ) => addPluginPointCloudLayer(api, host, source, options),
+    addIcebergLayer: (url: string, options?: GeoLibreIcebergLayerOptions) =>
+      addPluginIcebergLayer(mapControllerRef, url, options),
     resolvePluginAssetUrl: resolvePluginAssetUrlForLoadedPlugin,
     readPluginAsset: readPluginAssetForLoadedPlugin,
     activatePlugin: async (pluginId: string, state?: unknown) => {
@@ -654,6 +674,15 @@ export function createAppAPI(
       host.persistProjectPluginState(before);
       return !manager.isActive(pluginId);
     },
+    getTimelineState: host.getTimelineState,
+    onTimelineChange: host.onTimelineChange,
+    setTimelineTime: host.setTimelineTime,
+    setTimelinePlaying: host.setTimelinePlaying,
+    // The host's concrete impl takes the owner id as a trailing argument, which
+    // the plugin manager's per-plugin scope injects (see scopeAppToPlugin).
+    setDeckLayers: ((layers, ownerPluginId?: string) => {
+      if (ownerPluginId) host.setPluginDeckLayers(api, ownerPluginId, layers);
+    }) as GeoLibrePlugins.GeoLibreAppAPI["setDeckLayers"],
     queryOvertureFeatures: host.queryOvertureFeatures,
     ...createPluginLayerGroupActions(),
     ...createPluginLayerStyleActions(),
@@ -666,6 +695,7 @@ export function createAppAPI(
     },
     getViewBounds: () => mapControllerRef?.current?.getViewBounds() ?? null,
     getMap: () => mapControllerRef?.current?.getMap() ?? null,
+    registerMapProtocol: registerPluginMapProtocol,
     readRasterWindow: (layerId: string, options: GeoLibreRasterWindowOptions) =>
       host.readRasterWindow(layerId, options),
     getMapRenderer: () => useAppStore.getState().primaryRenderer,

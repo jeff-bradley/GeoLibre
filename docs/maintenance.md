@@ -97,6 +97,20 @@ fail again with "Unsupported data format/bitsPerSample";
 `readRasterData` warns when the map is missing, and
 `tests/upstream-contracts.test.ts` checks the map and key on a real image.
 
+### `pmtiles` (`packages/map/package.json`) — cache and header internals
+
+`remotePMTilesArchive` (`packages/map/src/pmtiles-layer.ts`) reads a remote
+archive through `RemoteSource`, which calls `FetchSource.setHeaders` before each
+read so plugin request headers reach it, and through `RetryingCache`, a
+`SharedPromiseCache` subclass that empties the cache's `cache` and
+`invalidations` maps when a read fails, because the library keeps a failed read
+for good. If a bump stops sending `customHeaders` or keeps reads somewhere else,
+plugin headers or the retry stop working with no build error. The "plugin app
+API PMTiles archives" suite in `tests/app-api.test.ts` drives the real package for
+both. It cannot show that `getBytes` still copies `customHeaders` before its
+first `await`, which keeps each read in flight on its own headers; read the
+method after a bump.
+
 ### `maplibre-gl`
 
 MapLibre is pinned to an exact version (6.20.0, style spec 26.11.0, both also
@@ -113,8 +127,12 @@ together.
   engine:
   - `map-transform-compat.ts` gives `@deck.gl/mapbox` a `map.transform` that
     reads `height`, `elevation` and `_nearZ`/`_farZ` from the live
-    `projectedCamera` (`tests/map-transform-compat.test.ts`). Without it deck.gl
-    overlays throw every frame once terrain is on.
+    `projectedCamera`, and re-exposes `map.painter.transform` delegating to
+    `map.transform` for `@dvt3d/maplibre-three-plugin` (used by
+    `maplibre-gl-splat`, which reads `painter.transform.fov` and camera fields
+    in `MapScene` / `CameraSync`) (`tests/map-transform-compat.test.ts` and
+    `tests/upstream-contracts.test.ts`). Without it deck.gl overlays throw once
+    terrain is on and Gaussian Splatting fails to open.
   - `cameraAltitudeFromProjectedCamera` (same file) mirrors MapLibre's
     `getCameraAltitude` for the Eye alt readout; its test compares it with the
     installed engine's own camera math on Mercator and globe cameras.
@@ -598,6 +616,15 @@ so a restore can put the asset back, and `hide`/`show` keep a control mounted
 only for a restore out of sight. The compiler checks all of it;
 `tests/splatting-restore.test.ts` drives a fake with that API. After a bump,
 load a splat, save and reopen the project, and check it comes back in place.
+
+Because `maplibre-gl-splat`'s `sampleData` dropdown only writes the URL input,
+`bindSamplePresetSync` / `applySplattingSamplePlacement` in `splatting.ts`
+listens (capture phase) on the control container for clicks on
+`.splat-sample-option` buttons, looks up the preset by `option.title`, and
+populates the `Lng`/`Lat`/`Alt` (`placeholder`), `X`/`Y`/`Z` (`span` label),
+and `Scale` numeric inputs via `input` events. `tests/upstream-contracts.test.ts`
+checks those selectors and listeners against the published bundle; if a bump
+adds native per-sample placement to `sampleData`, drop the DOM sync.
 
 ### `maplibre-gl-geo-editor` — edit mode names
 
@@ -1791,3 +1818,13 @@ output when a build actually runs. Rebuild, or delete the stale directory.
   changed size cap, limit, or behavioral caveat still has to be carried over by
   hand — update the skill in the same PR. A stale caveat sends an agent down a
   path that no longer works, with no failure anywhere.
+
+## Module architecture and monolith boundaries
+
+Large multi-concern modules are decomposed by domain with thin entry-point barrels so existing import paths stay backward compatible while keeping individual files focused and reviewable:
+
+- **Core type definitions (`packages/core/src/types/`).** `packages/core/src/types.ts` is a thin barrel re-exporting domain modules under `packages/core/src/types/`: `constants.ts` (project constants and defaults), `style.ts` (layer styles, labels, color ramps, classification, legend, and blend modes), `layer.ts` (layer configs, metadata, and level filters), `view.ts` (map view, controls, terrain, and print layouts), `storymap.ts` (story map config and chapters), `processing.ts` (processing pipelines and parameters), and `project.ts` (root project document, bookmarks, preferences, and snapshots). Keep new types in the matching domain module and re-export through `packages/core/src/types/index.ts`.
+- **Desktop project file actions (`apps/geolibre-desktop/src/hooks/project-file-actions/`).** `useProjectFileActions.ts` coordinates project lifecycle actions while delegating pure helpers (`import-helpers.ts`), shared parameter/return interfaces (`types.ts`), external project imports (QGIS `.qgs`/`.qgz` and ArcGIS Pro `.aprx` in `useExternalProjectImports.ts`), and project export flows (`useProjectExports.ts`).
+- **Backend server API (`backend/geolibre_server_api/geolibre_server_api/`).** `main.py` wires FastAPI routes and re-exports symbols for compatibility, while Pydantic request/response schemas live in `schemas.py`, object/filesystem storage helpers live in `storage.py`, SQLite/Postgres schema bootstrap and migrations live in `db_migrations.py`, and security/rate-limit middleware lives in `middleware.py`.
+- **Python MCP server (`python/src/geolibre/mcp/`).** `server.py` owns server setup and project-authoring tools, while shared validators and constants live in `_helpers.py`, MCP Apps interactive preview and write-back tools live in `_preview_tools.py`, and desktop relay live tools live in `_live_tools.py`.
+- **Renderer adapter boundary (`packages/map/src/map-engine.ts`).** Non-MapLibre engines (Mapbox, Cesium, ArcGIS) implement the capability-gated `MapEngine` interface (`getCapabilities()`, `getLayerSupportMatrix()`). Upstream-internal seams (such as MapLibre camera/painter shims and upstream DOM/bundle contracts) stay isolated in dedicated compatibility modules and are verified automatically by `tests/upstream-contracts.test.ts` on dependency upgrades.

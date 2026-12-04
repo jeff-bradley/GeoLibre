@@ -1,4 +1,9 @@
-import { resolveReadableUrl, type GeoLibreLayer } from "@geolibre/core";
+import {
+  getLayerFieldNames,
+  materializeLayerGeoJson,
+  resolveReadableUrl,
+  type GeoLibreLayer,
+} from "@geolibre/core";
 import type { Feature, FeatureCollection, Geometry } from "geojson";
 import {
   DuckDBDataProtocol,
@@ -161,13 +166,22 @@ export function previewLayerColumns(
     // property already provides it under different casing (e.g. "GEOM").
     const seenLower = new Set<string>();
     const columns: string[] = [];
-    const features = layer.geojson?.features ?? [];
-    for (const feature of features.slice(0, COLUMN_SCAN_FEATURE_LIMIT)) {
-      const properties = feature.properties;
-      if (!properties) continue;
-      for (const key of Object.keys(properties)) {
-        // Skip GDAL's synthetic FID: it is dropped from registered layers, so
-        // offering it as a completion would only mislead.
+    const features = layer.geojson?.features;
+    if (features) {
+      for (const feature of features.slice(0, COLUMN_SCAN_FEATURE_LIMIT)) {
+        const properties = feature.properties;
+        if (!properties) continue;
+        for (const key of Object.keys(properties)) {
+          // Skip GDAL's synthetic FID: it is dropped from registered layers, so
+          // offering it as a completion would only mislead.
+          if (isAutoFidColumn(key) || seen.has(key)) continue;
+          seen.add(key);
+          seenLower.add(key.toLowerCase());
+          columns.push(key);
+        }
+      }
+    } else {
+      for (const key of getLayerFieldNames(layer, COLUMN_SCAN_FEATURE_LIMIT)) {
         if (isAutoFidColumn(key) || seen.has(key)) continue;
         seen.add(key);
         seenLower.add(key.toLowerCase());
@@ -250,12 +264,13 @@ export async function registerLayerTables(
       continue;
     }
 
-    if (!layer.geojson) continue;
+    const geojson = materializeLayerGeoJson(layer);
+    if (!geojson) continue;
     const fileName = `${filePrefix}__${tableName}.geojson`;
     // Drop GDAL's reserved OGC_FID and rename case-only duplicate property
     // names (DuckDB columns are case-insensitive), either of which would make
     // ST_Read fail with a duplicate-column binder error (issues #499, #3514).
-    await db.registerFileText(fileName, JSON.stringify(prepareGeoJsonForStRead(layer.geojson)));
+    await db.registerFileText(fileName, JSON.stringify(prepareGeoJsonForStRead(geojson)));
     // Track immediately after registration so a failure in the CREATE TABLE
     // below still leaves this file in the cleanup list.
     registeredFiles?.push(fileName);
@@ -590,7 +605,24 @@ export function rowsToFeatureCollection(
  * @returns Columns, rows, row count, geometry column name, and GeoJSON result.
  * @throws Whatever DuckDB throws for invalid SQL (surfaced to the caller).
  */
-export async function runSqlQuery(sql: string, layers: GeoLibreLayer[]): Promise<SqlQueryResult> {
+export interface RunSqlQueryOptions {
+  /**
+   * When false (automatic reactive derivations and unattended scheduled SQL
+   * refreshes), skip cloud-URL resolution and bare file-path rewriting so
+   * queries cannot be rewritten into external file or network readers.
+   */
+  allowExternalAccess?: boolean;
+}
+
+export async function runSqlQuery(
+  sql: string,
+  layers: GeoLibreLayer[],
+  signal?: AbortSignal,
+  options?: RunSqlQueryOptions,
+): Promise<SqlQueryResult> {
+  if (signal?.aborted) {
+    throw new DOMException("Query aborted", "AbortError");
+  }
   // Strip a trailing semicolon and any trailing comment (literal-aware) so the
   // statement can be wrapped in the geometry-detection subquery `... FROM
   // (<sql>) AS ...` without the terminator or a line comment breaking it.
@@ -600,21 +632,32 @@ export async function runSqlQuery(sql: string, layers: GeoLibreLayer[]): Promise
       "Only a single SQL statement is supported. Remove any intermediate semicolons.",
     );
   }
-  // Translate cloud object-store URLs (s3://, gs://, az://) to their public
-  // HTTPS equivalents so they flow through the HTTP range reader pipeline.
-  const withCloudUrls = await resolveCloudUrls(cleaned);
-  // Wrap bare URLs/paths after FROM/JOIN in the matching reader so the
-  // convenient `SELECT * FROM https://…/x.parquet` form runs.
-  const rewritten = rewriteBareSources(withCloudUrls);
+  const allowExternalAccess = options?.allowExternalAccess ?? true;
+  let rewritten = cleaned;
+  let hasRemoteReader = false;
+  if (allowExternalAccess) {
+    // Translate cloud object-store URLs (s3://, gs://, az://) to their public
+    // HTTPS equivalents so they flow through the HTTP range reader pipeline.
+    const withCloudUrls = await resolveCloudUrls(cleaned);
+    if (signal?.aborted) {
+      throw new DOMException("Query aborted", "AbortError");
+    }
+    // Wrap bare URLs/paths after FROM/JOIN in the matching reader so the
+    // convenient `SELECT * FROM https://…/x.parquet` form runs.
+    rewritten = rewriteBareSources(withCloudUrls);
 
-  // Only a query that actually reads a remote source can hit the poisoned-
-  // instance path, so gate the recovery on a real remote reader call (not an
-  // http URL that merely appears in a string literal or WHERE clause).
-  const hasRemoteReader = statementHasRemoteReader(rewritten);
+    // Only a query that actually reads a remote source can hit the poisoned-
+    // instance path, so gate the recovery on a real remote reader call (not an
+    // http URL that merely appears in a string literal or WHERE clause).
+    hasRemoteReader = statementHasRemoteReader(rewritten);
+  }
 
   // Run one attempt, ref-counting the instance so a poison recovery can defer
   // terminating it until no query is still using it.
   const attempt = async (db: AsyncDuckDB): Promise<SqlQueryResult> => {
+    if (signal?.aborted) {
+      throw new DOMException("Query aborted", "AbortError");
+    }
     acquireSqlDatabase(db);
     try {
       return await runSqlStatementOnce(rewritten, layers, db);
@@ -624,6 +667,9 @@ export async function runSqlQuery(sql: string, layers: GeoLibreLayer[]): Promise
   };
 
   const db = await getSqlDatabase();
+  if (signal?.aborted) {
+    throw new DOMException("Query aborted", "AbortError");
+  }
   try {
     return await attempt(db);
   } catch (error) {
