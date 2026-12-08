@@ -113,7 +113,7 @@ method after a bump.
 
 ### `maplibre-gl`
 
-MapLibre is pinned to an exact version (6.20.0, style spec 26.11.0, both also
+MapLibre is pinned to an exact version (6.21.0, style spec 27.1.0, both also
 in the root `overrides`). Dependabot does not move the overrides, so a bump PR
 that leaves them behind nests a second `maplibre-gl` and fails the build with
 `... is not assignable to parameter of type 'IControl'`; move all of them
@@ -218,7 +218,7 @@ together.
 
 ### `mapbox-gl`
 
-Mapbox is pinned to an exact version (3.36.0, checked against Mapbox Standard
+Mapbox is pinned to an exact version (3.36.1, checked against Mapbox Standard
 with a valid access token). Keep the npm version, CDN version, and integrity
 hashes together, and repeat the `e2e/mapbox-*.spec.ts` run with `MAPBOX_TOKEN`
 set before taking the next upgrade.
@@ -638,12 +638,19 @@ renames or drops a mode just loses that button with no error.
 `EditMode` type and update both the list and that test's pattern, or drop
 both if upstream removed the mode.
 
-The package declares a Geoman peer range (`>=0.9.1 <0.10.0` through 0.12.0)
-that excludes the Geoman 0.10 this repo installs, so a fresh `npm install` of
-a new version stops on ERESOLVE. Until upstream widens the range, take the new
-entry's `version`, `resolved`, `integrity`, `dependencies` and
-`peerDependencies` from `npm view maplibre-gl-geo-editor@<version> --json`,
-edit them into `package-lock.json`, and check with `npm ci`.
+### `maplibre-gl-geo-editor` — undo/redo keys
+
+`useUndoRedoShortcuts` (`apps/geolibre-desktop/src/hooks/`) skips a
+Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z or Ctrl+Y that is already `defaultPrevented`
+(#3891). That relies on two things the package does, neither checked by
+the compiler: its keydown handler is on `document`, so it runs before the
+app's `window` listener, and since 0.12.2 it calls `preventDefault()` only
+when its own `undo()`/`redo()` acted. If a bump moves the listener to
+`window`, the app undo runs too and reverts the restored feature. If it
+prevents the key unconditionally again, app undo stops working whenever
+the editor is open. `tests/upstream-contracts.test.ts` checks both in the
+published bundle. On a bump, still delete a selected sketch, press Ctrl+Z,
+and confirm it comes back and the app history is untouched.
 
 ### `@geoman-io/maplibre-geoman-free` (`packages/plugins/package.json`) — change-mode and shape-marker internals
 
@@ -1818,6 +1825,28 @@ output when a build actually runs. Rebuild, or delete the stale directory.
   changed size cap, limit, or behavioral caveat still has to be carried over by
   hand — update the skill in the same PR. A stale caveat sends an agent down a
   path that no longer works, with no failure anywhere.
+- **The digitizing skill.** `skills/geolibre-digitize/` drives a running
+  GeoLibre from outside to trace features from imagery in the Geo Editor. It
+  holds no reference to the map or the editor; it uses what an embedding page
+  and a person have. Over the `?embed=1` bridge it sends `getView`, `flyTo`,
+  `listLayers`, `addTileLayer`, `addCogLayer`, `setStyle` and
+  `getDrawnFeatures`, plus `geolibre:request-state` and `geolibre:load-project`
+  to set `preferences.map.geoEditor`, and it finds the Sketches layer by
+  `metadata.sourceKind`; `tests/digitize-skill.test.ts` fails when one of those
+  commands stops being a scripting handler or `SKETCHES_SOURCE_KIND` changes.
+  Everything else is a click on DOM that `maplibre-gl-geo-editor` renders,
+  which no test can see:
+  `.geo-editor-tool-button[data-mode]` with modes `polygon`, `line`, `marker`,
+  `select` and `delete`, the `--active` modifier, the "Clear selection" button
+  by `title`, and the Feature properties form
+  (`.geo-editor-attribute-panel`, its `--hidden` modifier and `-close` button,
+  inputs by `name`, `[data-save-btn]`). It also relies on a sketch's `id`
+  surviving into `getDrawnFeatures`, on Select then Delete removing the
+  selection, and on the map element being `.maplibregl-map` with the app's
+  `button[aria-label="GeoEditor"]` to open the toolbar. After bumping
+  `maplibre-gl-geo-editor` or changing any of these, run the skill once against
+  a local build (`open --app http://localhost:5173 --headless`, a `draw` with a
+  `replace`, a `tag`, a `delete`).
 
 ## Module architecture and monolith boundaries
 

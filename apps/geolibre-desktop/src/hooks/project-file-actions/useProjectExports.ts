@@ -22,6 +22,7 @@ import {
   isExportDataAllowed,
 } from "../../lib/geojson-zip-export";
 import { buildProjectHtml, viewerChromeParams } from "../../lib/html-export";
+import { buildProjectLightweightHtml } from "../../lib/lightweight-html-project";
 import { isLayersPanelCollapsed } from "../../lib/layer-panel-collapse";
 import { pickLayerStylesFile } from "../../lib/layer-style-files";
 import { notify } from "../../lib/notify";
@@ -148,6 +149,74 @@ export function useProjectExports({
         mimeType: "text/html",
       });
       return savedPath !== null;
+    } catch (error) {
+      setActionError(
+        error instanceof Error ? error.message : t("toolbar.error.couldNotExportHtml"),
+      );
+      return false;
+    } finally {
+      isSavingRef.current = false;
+    }
+  };
+
+  // Export the project as a lightweight page that draws it with MapLibre GL JS
+  // directly, without loading the GeoLibre app (#3813). Same guard, name prompt
+  // and save flow as Export as HTML.
+  const handleExportLightweightHtml = async (): Promise<boolean> => {
+    if (isSavingRef.current) return false;
+    isSavingRef.current = true;
+    try {
+      const exportProjectGeneration = useAppStore.getState().projectGeneration;
+      const projectName = useAppStore.getState().projectName.trim() || DEFAULT_PROJECT_NAME;
+      const slug =
+        projectName
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "") || "geolibre-map";
+      let defaultName = `${slug}.html`;
+      if (browserSaveFallsBackToDownload()) {
+        const chosen = await askSaveName(
+          defaultName,
+          {
+            title: t("toolbar.item.exportLightweightHtmlAsTitle"),
+            description: t("toolbar.item.exportHtmlAsDesc"),
+            label: t("toolbar.item.exportHtmlFileName"),
+            placeholder: t("toolbar.item.exportHtmlFileNamePlaceholder"),
+          },
+          exportProjectGeneration,
+        );
+        if (chosen === null) return false;
+        defaultName = ensureHtmlFileName(chosen, slug);
+      }
+      const { project, defaultProjectName } = await buildEmbeddedProject(projectName);
+      if (useAppStore.getState().projectGeneration !== exportProjectGeneration) return false;
+      const { html, skippedLayers, unclusteredLayers } = await buildProjectLightweightHtml(
+        project,
+        defaultProjectName,
+      );
+      const savedPath = await saveTextFileWithFallback(html, {
+        defaultName,
+        filters: [{ name: t("toolbar.item.htmlFile"), extensions: ["html"] }],
+        browserTypes: [
+          {
+            description: t("toolbar.item.htmlFile"),
+            accept: { "text/html": [".html"] },
+          },
+        ],
+        mimeType: "text/html",
+      });
+      if (savedPath === null) return false;
+      if (skippedLayers.length > 0) {
+        notify.warning(
+          t("toolbar.item.lightweightHtmlSkipped", { names: skippedLayers.join(", ") }),
+        );
+      }
+      if (unclusteredLayers.length > 0) {
+        notify.warning(
+          t("toolbar.item.lightweightHtmlUnclustered", { names: unclusteredLayers.join(", ") }),
+        );
+      }
+      return true;
     } catch (error) {
       setActionError(
         error instanceof Error ? error.message : t("toolbar.error.couldNotExportHtml"),
@@ -558,6 +627,7 @@ export function useProjectExports({
 
   return {
     handleExportHtml,
+    handleExportLightweightHtml,
     handleExportLayerStyles,
     handleExportLayers,
     handleExportGeojsonZip,

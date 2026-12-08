@@ -39,6 +39,8 @@ import { isGlobeControlToggleClick } from "./globe-control-toggle";
 import { createGlobalIdentifyHitDeduper } from "./identify-all";
 import {
   duckDBBridge,
+  elevation3dBridge,
+  isElevation3dVectorLayer,
   fetchServiceIdentifyProperties,
   isAbortError,
   isBridgedRasterIdentifyLayer,
@@ -716,6 +718,19 @@ export const MapCanvas = memo(function MapCanvas({
           hits.push(hit);
         }
 
+        // Nor do vector layers drawn in 3D.
+        for (const candidate of eligibleLayers) {
+          if (!isElevation3dVectorLayer(candidate)) continue;
+          const result = elevation3dBridge()?.identifyLayerAtPoint?.(candidate.id, event.point);
+          if (!result) continue;
+          hits.push({
+            layer: candidate,
+            properties: result.properties,
+            feature: result.feature,
+            featureId: result.featureId,
+          });
+        }
+
         // DuckDB query layers draw through deck.gl, so they own no MapLibre
         // style layer and never surface in queryRenderedFeatures. The plugin
         // bridge picks them the same way the single-layer path does.
@@ -1182,6 +1197,35 @@ export const MapCanvas = memo(function MapCanvas({
         return;
       }
 
+      if (isElevation3dVectorLayer(layer)) {
+        const result = elevation3dBridge()?.identifyLayerAtPoint?.(layer.id, event.point);
+        if (!result) {
+          clearIdentifyResult();
+          return;
+        }
+        const content = createIdentifyPopupElement(
+          layer.name,
+          result.properties,
+          result.featureId,
+          {
+            popup: layer.popup,
+            fieldVisibility: layer.fieldVisibility,
+            feature: result.feature,
+            zoom: map.getZoom(),
+          },
+        );
+        const editRow = createIdentifyEditActionsElement(
+          layer,
+          result.featureId,
+          identifyEditActionsRef.current,
+          identifyAllLabels,
+          () => removeIdentifyPopup(),
+        );
+        if (editRow) content.firstElementChild?.after(editRow);
+        showResolvedHitPopup(content, result.featureId);
+        return;
+      }
+
       const queryLayerIds = identifyStyleLayerIds(layer).filter((id) => map.getLayer(id));
       if (queryLayerIds.length === 0) {
         clearIdentifyResult();
@@ -1473,10 +1517,10 @@ export const MapCanvas = memo(function MapCanvas({
 
     /** Build the pointer handler for one hovered layer. */
     const moveHandlerFor = (layerId: string) => (event: maplibregl.MapLayerMouseEvent) => {
-      // A selection gesture owns the pointer while it draws, and the Identify
-      // crosshair means the user is about to click for the full popup: neither
-      // wants a tip trailing the cursor.
-      if (featureSelectionActive.current || useAppStore.getState().identifyLayerId) {
+      // A selection gesture owns the pointer while it draws, so it does not
+      // want a tip trailing the cursor. Identify mode still allows hover tips
+      // so users can preview a feature before clicking for the full popup.
+      if (featureSelectionActive.current) {
         removeTooltip();
         return;
       }
@@ -1520,30 +1564,31 @@ export const MapCanvas = memo(function MapCanvas({
     };
 
     bind();
+    // Clicking a feature opens its Identify popup, so clear any hover tip on
+    // click instead of leaving it sitting beside the newly opened popup.
+    // Moving off the canvas (e.g. onto an open Identify popup or side panel)
+    // does not always fire layer `mouseleave`, so clear on map `mouseout` too.
+    map.on("click", removeTooltip);
+    map.on("mouseout", removeTooltip);
     // syncLayers creates the style layers and then dispatches this event, so
     // re-bind on it to catch layers that did not exist yet on the first run.
     window.addEventListener("geolibre-layer-labels-change", bind);
-    // A selection gesture takes the pointer the same way Identify does, and can
-    // be armed from a menu with the cursor sitting still on a hovered feature.
+    // A selection gesture takes the pointer and can be armed from a menu with
+    // the cursor sitting still on a hovered feature.
     window.addEventListener(FEATURE_SELECTION_BEGIN_EVENT, removeTooltip);
-    // Identify is armed from the toolbar, with no pointer event to hide a tip
-    // that is already open. `mouseleave` does not fire under a motionless
-    // cursor, so without this the tooltip would sit there while the Identify
-    // popup opened beside it. Same off->on guard as the photo-popup effect:
-    // this listener runs on every store change, so testing the current value
-    // alone would keep clearing a tip the user is still reading.
     // A pin change re-keys this effect only when it changes which layers want a
     // tip, so a comparison could outlive "Stop comparing" (or show the old pin)
     // under a motionless cursor. Drop it; the next move draws the right tip.
-    const unsubscribeIdentify = useAppStore.subscribe((state, prev) => {
-      if (state.identifyLayerId && !prev.identifyLayerId) removeTooltip();
-      else if (state.comparePin !== prev.comparePin) removeTooltip();
+    const unsubscribeCompare = useAppStore.subscribe((state, prev) => {
+      if (state.comparePin !== prev.comparePin) removeTooltip();
     });
 
     return () => {
+      map.off("click", removeTooltip);
+      map.off("mouseout", removeTooltip);
       window.removeEventListener("geolibre-layer-labels-change", bind);
       window.removeEventListener(FEATURE_SELECTION_BEGIN_EVENT, removeTooltip);
-      unsubscribeIdentify();
+      unsubscribeCompare();
       unbind();
       removeTooltip();
     };
