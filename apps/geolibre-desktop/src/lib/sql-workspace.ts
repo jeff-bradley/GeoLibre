@@ -432,6 +432,11 @@ export async function registerLayerTables(
       const resolvedUrl = await resolveReadableUrl(parquetUrl);
       const handle = `__geolibre_parquet_${tableName}.parquet`;
       if (dbHandles.get(handle) !== resolvedUrl) {
+        try {
+          await db.dropFile(handle);
+        } catch {
+          // Ignore when the handle was not previously registered in DuckDB
+        }
         await db.registerFileURL(handle, resolvedUrl, DuckDBDataProtocol.HTTP, true);
         dbHandles.set(handle, resolvedUrl);
       }
@@ -689,9 +694,14 @@ async function registerRemoteSources(
     index += 1;
     const isParquet = reader === "read_parquet" || reader === "parquet_scan";
     if (isParquet) {
-      // directIO = true forces range-based reads so the whole file is never
-      // buffered locally.
-      await db.registerFileURL(handle, url, DuckDBDataProtocol.HTTP, true);
+      // Normalize unsigned GCS HTTPS URLs (`https://storage.googleapis.com/<bucket>/<key>`)
+      // to `s3://<bucket>/<key>` so GeoLibre's registered cloud signer (`/api/sign`) signs them;
+      // fall back to the original HTTPS URL if no signer claims that bucket.
+      const gcsMatch = url.match(/^https:\/\/storage\.googleapis\.com\/([^/?#]+)\/([^?#]+)$/i);
+      const signableUrl = gcsMatch ? `s3://${gcsMatch[1]}/${gcsMatch[2]}` : url;
+      const resolved = await resolveReadableUrl(signableUrl);
+      const finalUrl = resolved === signableUrl ? url : resolved;
+      await db.registerFileURL(handle, finalUrl, DuckDBDataProtocol.HTTP, true);
     } else {
       // Dynamic REST APIs and remote CSV/JSON endpoints frequently reject HTTP HEAD (405)
       // or HTTP Range headers. Fetch via standard browser GET and register as an in-memory virtual file.
