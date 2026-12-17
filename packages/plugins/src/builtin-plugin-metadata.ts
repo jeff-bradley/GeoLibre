@@ -491,6 +491,15 @@ export const BUILT_IN_PLUGIN_METADATA = [
     category: "tools",
   },
   {
+    id: "hitachi-lmp-prices",
+    name: "Hitachi LMP Prices",
+    version: "1.0.0",
+    restoresPanelCollapseState: true,
+    engines: ["maplibre", "mapbox", "arcgis", "cesium"],
+    hooks: [],
+    category: "tools",
+  },
+  {
     id: "maplibre-gl-streetview",
     name: "Street View",
     version: "0.5.0",

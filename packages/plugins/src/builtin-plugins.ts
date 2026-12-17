@@ -7,6 +7,7 @@ import {
   DEFAULT_ROUTE_ANIMATION_SETTINGS,
   DEFAULT_FLIGHT_SIMULATOR_SETTINGS,
 } from "./builtin-plugin-defaults";
+export { installHitachiCloudSigner } from "./plugins/gcs-protocol";
 
 // Static import expressions let the bundler split implementations while the
 // catalog itself stays available without evaluating any implementation.
@@ -49,6 +50,7 @@ const modules = createBuiltInPluginModules({
   geolens: () => import("./plugins/maplibre-geolens"),
   "hitachi-energy": () => import("./plugins/maplibreHitachiEnergyPlugin"),
   "hitachi-routing": () => import("./plugins/maplibreHitachiRoutingPlugin"),
+  "hitachi-lmp": () => import("./plugins/maplibreHitachiLmpPlugin"),
   streetview: () => import("./plugins/maplibre-streetview"),
   mapillary: () => import("./plugins/maplibre-mapillary"),
   h3: () => import("./plugins/maplibre-h3"),
@@ -165,6 +167,8 @@ const pluginLoaders = {
     (await modules.loadModule("hitachi-energy")).maplibreHitachiEnergyPlugin,
   "hitachi-grid-routing": async () =>
     (await modules.loadModule("hitachi-routing")).maplibreHitachiRoutingPlugin,
+  "hitachi-lmp-prices": async () =>
+    (await modules.loadModule("hitachi-lmp")).maplibreHitachiLmpPlugin,
   "maplibre-gl-streetview": async () =>
     (await modules.loadModule("streetview")).maplibreStreetViewPlugin,
   "maplibre-gl-mapillary": async () =>
@@ -269,6 +273,8 @@ const pluginPeeks = {
     modules.peekModule("hitachi-energy")?.maplibreHitachiEnergyPlugin,
   "hitachi-grid-routing": () =>
     modules.peekModule("hitachi-routing")?.maplibreHitachiRoutingPlugin,
+  "hitachi-lmp-prices": () =>
+    modules.peekModule("hitachi-lmp")?.maplibreHitachiLmpPlugin,
   "maplibre-gl-streetview": () => modules.peekModule("streetview")?.maplibreStreetViewPlugin,
   "maplibre-gl-mapillary": () => modules.peekModule("mapillary")?.maplibreMapillaryPlugin,
   "maplibre-h3-grid": () => modules.peekModule("h3")?.maplibreH3Plugin,

@@ -8,7 +8,16 @@ import {
 
 export const HITACHI_BUCKET = "he-dev-emi-shlmp-01-gis";
 
-const SIGNED_TTL_MS = 2 * 60 * 60 * 1000;
+// Keep client-side cache TTL safely under the server's 1-hour V4 signed URL TTL.
+const SIGNED_TTL_MS = 50 * 60 * 1000;
+
+// In-memory only signed URL cache (never persisted to localStorage).
+const signedUrlCache = new Map<string, { url: string; expiresAt: number }>();
+
+/** Clear all cached Hitachi signed URLs from memory (e.g. on sign-out or credential invalidation). */
+export function clearHitachiSignedUrlCache(): void {
+  signedUrlCache.clear();
+}
 
 /**
  * True only when the browser is running on localhost / loopback (local dev).
@@ -110,51 +119,42 @@ function extractHitachiBlobPath(url: string): string | null {
 
 /**
  * Resolves a GCS path or URL to a fresh signed URL from the backend signing service (`/api/sign`).
+ * Signed URLs are cached strictly in memory (never written to `localStorage`) and any
+ * authentication/signing failure throws explicitly rather than falling back to an unsigned GCS URL.
  */
 export async function resolveGcsSignedUrl(url: string, signal?: AbortSignal): Promise<string> {
   const blobPath = extractHitachiBlobPath(url) ?? url.replace(/^\/+/, "");
-  const cacheKey = `gcs_signed_url_${blobPath}`;
-
-  try {
-    const cachedStr = localStorage.getItem(cacheKey);
-    if (cachedStr) {
-      const cached = JSON.parse(cachedStr);
-      if (cached && cached.expiresAt > Date.now() + 5 * 60 * 1000) {
-        return cached.url;
-      }
-    }
-  } catch {
-    // Ignore storage access errors
+  const cached = signedUrlCache.get(blobPath);
+  if (cached && cached.expiresAt > Date.now() + 5 * 60 * 1000) {
+    return cached.url;
   }
 
-  try {
-    const res = await fetchHitachiSidecar(`/api/sign?path=${encodeURIComponent(blobPath)}`, {
-      signal,
-    });
-    const contentType = res.headers.get("content-type") || "";
-    if (res.ok && contentType.includes("application/json")) {
-      const data = await res.json();
-      const targetUrl = data?.signedUrl || data?.cdnUrl;
-      if (targetUrl) {
-        try {
-          localStorage.setItem(
-            cacheKey,
-            JSON.stringify({
-              url: targetUrl,
-              expiresAt: Date.now() + SIGNED_TTL_MS,
-            }),
-          );
-        } catch {
-          // Ignore storage quota errors
-        }
-        return targetUrl;
-      }
+  const res = await fetchHitachiSidecar(`/api/sign?path=${encodeURIComponent(blobPath)}`, {
+    signal,
+  });
+  const contentType = res.headers.get("content-type") || "";
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) {
+      clearHitachiSignedUrlCache();
+      throw new Error(`Unauthorized signing request for "${blobPath}" (HTTP ${res.status}).`);
     }
-  } catch {
-    // Fall back to direct storage URL below if sidecar is unreachable
+    throw new Error(`Failed to sign "${blobPath}" via /api/sign (HTTP ${res.status}).`);
+  }
+  if (!contentType.includes("application/json")) {
+    throw new Error(`Unexpected response from /api/sign for "${blobPath}" (${contentType || "unknown content-type"}).`);
   }
 
-  return `https://storage.googleapis.com/${HITACHI_BUCKET}/${blobPath}`;
+  const data = await res.json();
+  const targetUrl = data?.signedUrl || data?.cdnUrl;
+  if (typeof targetUrl !== "string" || !targetUrl) {
+    throw new Error(`Missing signedUrl in /api/sign response for "${blobPath}".`);
+  }
+
+  signedUrlCache.set(blobPath, {
+    url: targetUrl,
+    expiresAt: Date.now() + SIGNED_TTL_MS,
+  });
+  return targetUrl;
 }
 
 let activeHitachiSigner: S3UrlSigner | null = null;
@@ -188,6 +188,9 @@ export function installHitachiCloudSigner(): void {
     },
     fetchText: wrappedBase?.fetchText?.bind(wrappedBase),
     invalidateCredentials(target) {
+      if (!target?.bucket || target.bucket === HITACHI_BUCKET) {
+        clearHitachiSignedUrlCache();
+      }
       wrappedBase?.invalidateCredentials?.(target);
     },
     defaultLocation: wrappedBase?.defaultLocation?.bind(wrappedBase),
@@ -196,6 +199,20 @@ export function installHitachiCloudSigner(): void {
 
   activeHitachiSigner = hitachiSigner;
   registerS3UrlSigner(hitachiSigner);
+
+  // Ensure `lmp_prices` is registered in GeoLibre's DuckDB SQL Workspace on startup
+  // (points to our daily `by_time/` Parquet by default; updates dynamically when using the LMP plugin).
+  const g = globalThis as unknown as { __geolibreRemoteSqlCatalog?: Map<string, string> };
+  const defaultDayUri = `s3://${HITACHI_BUCKET}/shlmp_prices/by_time/date=2026-12-15/prices.parquet`;
+  if (!g.__geolibreRemoteSqlCatalog?.has("lmp_prices")) {
+    registerHitachiSqlTable("lmp_prices", defaultDayUri, {
+      id: "lmp_prices",
+      title: "Real-Time LMP Prices (Active View)",
+      tableName: "lmp_prices",
+      category: "Power Markets",
+      description: "Active LMP prices view (defaults to 2026-12-15 all-ISO; follows the LMP plugin's active date/ISO).",
+    });
+  }
 }
 
 export interface RemoteSqlCatalogColumn {

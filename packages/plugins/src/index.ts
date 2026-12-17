@@ -1509,4 +1509,5 @@ export {
 // Hitachi Energy GIS asset catalog and layer management plugin
 export { maplibreHitachiEnergyPlugin } from "./plugins/maplibreHitachiEnergyPlugin";
 export { maplibreHitachiRoutingPlugin } from "./plugins/maplibreHitachiRoutingPlugin";
+export { maplibreHitachiLmpPlugin } from "./plugins/maplibreHitachiLmpPlugin";
 
