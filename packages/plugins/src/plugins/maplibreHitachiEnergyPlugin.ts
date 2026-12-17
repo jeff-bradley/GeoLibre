@@ -16,19 +16,18 @@
 
 import type { GeoLibreAppAPI, GeoLibrePlugin } from "../types";
 import {
+  normalizeAppParameters,
   parseS3Url,
-  projectFromStore,
   resolveReadableUrl,
   s3ObjectHttpsUrl,
-  serializeProject,
   useAppStore,
+  type AppParameter,
 } from "@geolibre/core";
 import {
   registerAssistantGuidance,
   registerAssistantToolSpec,
 } from "../assistant-tool-registry";
 import {
-  fetchHitachiSidecar,
   installHitachiCloudSigner,
   isLocalLoopbackHost,
   registerHitachiSqlTable,
@@ -1295,6 +1294,153 @@ function registerHitachiAssistantTools(api: GeoLibreAppAPI): () => void {
         },
       }),
     );
+
+    disposers.push(
+      registerAssistantToolSpec({
+        name: "add_app_control",
+        description:
+          "Create or update an interactive App Control parameter (slider, dropdown, toggle, date-range, or AOI) in the App Controls panel. Reference it unquoted as {{id}} (or {{id.start}} / {{id.end}} for date-range) inside a run_sql query with add_as_layer=true to build a live reactive layer that recomputes automatically when the user adjusts the control.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            id: {
+              type: "string",
+              description: "Short identifier for {{id}} placeholders (letters, digits, underscore, e.g. 'radius_mi').",
+            },
+            label: {
+              type: "string",
+              description: "Human-readable label shown in the App Controls panel.",
+            },
+            type: {
+              type: "string",
+              enum: ["number", "select", "boolean", "date-range", "aoi"],
+              description: "Control widget type: number (slider), select (dropdown), boolean (toggle), date-range, or aoi.",
+            },
+            value: {
+              description: "Initial and default value matching the control type.",
+            },
+            min: { type: "number", description: "Minimum value (for type='number')." },
+            max: { type: "number", description: "Maximum value (for type='number')." },
+            step: { type: "number", description: "Step increment (for type='number')." },
+            unit: { type: "string", description: "Optional unit suffix displayed next to the slider (e.g. 'mi', 'kV', 'MW')." },
+            options: {
+              type: "array",
+              items: { type: "string" },
+              description: "Allowed choices (for type='select', e.g. ['All', 'Natural Gas', 'Solar']).",
+            },
+            description: { type: "string", description: "Optional short tooltip/description." },
+          },
+          required: ["id", "label", "type"],
+        },
+        callback: async (rawInput) => {
+          const input = (rawInput ?? {}) as {
+            id?: string;
+            label?: string;
+            type?: "number" | "select" | "boolean" | "date-range" | "aoi";
+            value?: unknown;
+            min?: number;
+            max?: number;
+            step?: number;
+            unit?: string;
+            options?: string[];
+            description?: string;
+          };
+          const id = String(input.id ?? "")
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9_]+/g, "_")
+            .replace(/^_+|_+$/g, "");
+          const label = String(input.label ?? id);
+          let candidate: Record<string, unknown>;
+          if (input.type === "number") {
+            const min = typeof input.min === "number" ? input.min : 0;
+            const max = typeof input.max === "number" ? input.max : 100;
+            const step = typeof input.step === "number" ? input.step : 1;
+            const val = typeof input.value === "number" ? input.value : min;
+            candidate = {
+              id,
+              label,
+              type: "number",
+              min,
+              max,
+              step,
+              value: val,
+              defaultValue: val,
+              ...(input.unit ? { unit: input.unit } : {}),
+              ...(input.description ? { description: input.description } : {}),
+            };
+          } else if (input.type === "select") {
+            const opts = (Array.isArray(input.options) ? input.options : []).map((o) => ({
+              value: String(o),
+              label: String(o),
+            }));
+            const val = typeof input.value === "string" ? input.value : (opts[0]?.value ?? "");
+            candidate = {
+              id,
+              label,
+              type: "select",
+              options: opts,
+              value: val,
+              defaultValue: val,
+              ...(input.description ? { description: input.description } : {}),
+            };
+          } else if (input.type === "boolean") {
+            const val = typeof input.value === "boolean" ? input.value : false;
+            candidate = {
+              id,
+              label,
+              type: "boolean",
+              value: val,
+              defaultValue: val,
+              ...(input.description ? { description: input.description } : {}),
+            };
+          } else if (input.type === "date-range") {
+            const pair: [string, string] =
+              Array.isArray(input.value) && input.value.length === 2
+                ? [String(input.value[0]), String(input.value[1])]
+                : ["2025-01-01", "2026-12-31"];
+            candidate = {
+              id,
+              label,
+              type: "date-range",
+              value: pair,
+              defaultValue: pair,
+              ...(input.description ? { description: input.description } : {}),
+            };
+          } else {
+            candidate = {
+              id,
+              label,
+              type: "aoi",
+              value: null,
+              defaultValue: null,
+              ...(input.description ? { description: input.description } : {}),
+            };
+          }
+
+          const normalized = normalizeAppParameters([candidate]);
+          if (!normalized || normalized.length === 0) {
+            throw new Error(`Invalid App Control definition for "${input.id}".`);
+          }
+          const valid: AppParameter = normalized[0]!;
+          const state = useAppStore.getState();
+          const exists = state.appParameters.some((p) => p.id === valid.id);
+          if (exists) {
+            state.updateAppParameter(valid.id, valid);
+          } else {
+            state.addAppParameter(valid);
+          }
+          return {
+            status: exists ? "updated" : "created",
+            id: valid.id,
+            type: valid.type,
+            label: valid.label,
+            placeholder: `{{${valid.id}}}`,
+            totalControls: useAppStore.getState().appParameters.length,
+          };
+        },
+      }),
+    );
   } catch (err) {
     console.warn("[Hitachi Energy] Could not register assistant tools:", err);
   }
@@ -1308,41 +1454,6 @@ function registerHitachiAssistantTools(api: GeoLibreAppAPI): () => void {
       }
     }
   };
-}
-
-function slugifyMapName(name: string): string {
-  return name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 80);
-}
-
-function buildMapShareUrl(slug: string): string {
-  if (typeof window === "undefined" || !window.location) {
-    return `/api/maps/${slug}.geolibre.json`;
-  }
-  const origin = window.location.origin;
-  const apiBase =
-    isLocalLoopbackHost() && window.location.port !== "8000" && window.location.port !== "8080"
-      ? "http://127.0.0.1:8000"
-      : origin;
-  const projectJsonUrl = `${apiBase}/api/maps/${encodeURIComponent(slug)}.geolibre.json`;
-  const appUrl = new URL(window.location.pathname, origin);
-  appUrl.searchParams.set("url", projectJsonUrl);
-  return appUrl.href;
-}
-
-function resolveProjectJsonFetchUrl(slug: string): string {
-  if (typeof window === "undefined" || !window.location) {
-    return `/api/maps/${slug}.geolibre.json`;
-  }
-  const apiBase =
-    isLocalLoopbackHost() && window.location.port !== "8000" && window.location.port !== "8080"
-      ? "http://127.0.0.1:8000"
-      : window.location.origin;
-  return `${apiBase}/api/maps/${encodeURIComponent(slug)}.geolibre.json`;
 }
 
 const HITACHI_LABEL_PREFIX = "hitachi-pmtiles-label-";
@@ -1731,7 +1842,6 @@ export const maplibreHitachiEnergyPlugin: GeoLibrePlugin = {
     unregisterLabelSync?.();
     unregisterLabelSync = installPMTilesLabelSync(api);
 
-    let activePanelTab: "layers" | "maps" = "layers";
     let currentSearchQuery = "";
     let activeCategoryFilter = "All";
     const expandedCategories = new Set<string>([
@@ -1755,44 +1865,15 @@ export const maplibreHitachiEnergyPlugin: GeoLibrePlugin = {
           panel.style.cssText =
             "display:flex;flex-direction:column;gap:10px;padding:12px;height:100%;box-sizing:border-box;font-size:13px;color:hsl(var(--foreground));overflow:hidden;";
 
-          // Top Mode Switcher: Layers Catalog vs Private GCS Saved Maps
-          const tabBar = document.createElement("div");
-          tabBar.style.cssText =
-            "display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:3px;border-radius:7px;background:hsl(var(--muted)/0.6);border:1px solid hsl(var(--border)/0.7);flex-shrink:0;";
-
-          const layersTabBtn = document.createElement("button");
-          layersTabBtn.type = "button";
-          layersTabBtn.textContent = "⚡ Catalog Layers";
-
-          const mapsTabBtn = document.createElement("button");
-          mapsTabBtn.type = "button";
-          mapsTabBtn.textContent = "💾 Saved Maps";
-
-          const styleTabBtn = (btn: HTMLButtonElement, active: boolean) => {
-            btn.style.cssText =
-              "padding:5px 8px;border-radius:5px;border:none;font-size:11.5px;font-weight:600;cursor:pointer;transition:all 0.12s ease;" +
-              (active
-                ? "background:hsl(var(--background));color:hsl(var(--foreground));box-shadow:0 1px 2px rgba(0,0,0,0.08);"
-                : "background:transparent;color:hsl(var(--muted-foreground));");
-          };
-
-          tabBar.append(layersTabBtn, mapsTabBtn);
-          panel.append(tabBar);
-
           // Container for the Catalog Layers view
           const layersView = document.createElement("div");
           layersView.style.cssText =
             "display:flex;flex-direction:column;gap:10px;flex:1 1 auto;min-height:0;overflow:hidden;";
 
-          // Container for the Saved Maps (GCS) view
-          const savedMapsView = document.createElement("div");
-          savedMapsView.style.cssText =
-            "display:none;flex-direction:column;gap:10px;flex:1 1 auto;min-height:0;overflow:hidden;";
-
-          panel.append(layersView, savedMapsView);
+          panel.append(layersView);
 
           // -----------------------------------------------------------------
-          // TAB 1: Catalog Layers UI
+          // Catalog Layers UI
           // -----------------------------------------------------------------
           const searchContainer = document.createElement("div");
           searchContainer.style.cssText = "position:relative;width:100%;box-sizing:border-box;";
@@ -2292,279 +2373,6 @@ export const maplibreHitachiEnergyPlugin: GeoLibrePlugin = {
             renderDatasets();
           });
 
-          // -----------------------------------------------------------------
-          // TAB 2: Private GCS Saved Maps UI (`/api/maps`)
-          // -----------------------------------------------------------------
-          const saveCard = document.createElement("div");
-          saveCard.style.cssText =
-            "display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid hsl(var(--border));border-radius:6px;background:hsl(var(--card));flex-shrink:0;";
-
-          const saveTitle = document.createElement("div");
-          saveTitle.textContent = "Save Current Map to GCS";
-          saveTitle.style.cssText = "font-size:12px;font-weight:600;color:hsl(var(--foreground));";
-
-          const saveRow = document.createElement("div");
-          saveRow.style.cssText = "display:flex;gap:6px;align-items:center;";
-
-          const mapNameInput = document.createElement("input");
-          mapNameInput.type = "text";
-          mapNameInput.placeholder = "Map name (e.g. ERCOT 500kV Study)";
-          mapNameInput.style.cssText =
-            "flex:1;min-width:0;padding:6px 10px;border:1px solid hsl(var(--border));border-radius:5px;background:hsl(var(--background));color:hsl(var(--foreground));font-size:12px;outline:none;";
-
-          const saveMapBtn = document.createElement("button");
-          saveMapBtn.type = "button";
-          saveMapBtn.textContent = "Save & Copy Link";
-          saveMapBtn.style.cssText = PRIMARY_BUTTON_STYLE + "white-space:nowrap;padding:6px 10px;";
-
-          saveRow.append(mapNameInput, saveMapBtn);
-
-          const saveStatus = document.createElement("div");
-          saveStatus.style.cssText = "font-size:11px;color:hsl(var(--muted-foreground));display:none;word-break:break-all;";
-
-          saveCard.append(saveTitle, saveRow, saveStatus);
-          savedMapsView.append(saveCard);
-
-          const mapsListHeader = document.createElement("div");
-          mapsListHeader.style.cssText =
-            "display:flex;justify-content:space-between;align-items:center;padding:0 2px;font-size:11px;color:hsl(var(--muted-foreground));flex-shrink:0;";
-          const mapsListCount = document.createElement("span");
-          mapsListCount.textContent = "Private GCS Maps";
-          const refreshMapsBtn = document.createElement("button");
-          refreshMapsBtn.type = "button";
-          refreshMapsBtn.textContent = "↻ Refresh";
-          refreshMapsBtn.style.cssText =
-            "background:none;border:none;color:hsl(var(--primary));cursor:pointer;font-size:11px;font-weight:500;padding:0;";
-          mapsListHeader.append(mapsListCount, refreshMapsBtn);
-          savedMapsView.append(mapsListHeader);
-
-          const mapsList = document.createElement("div");
-          mapsList.style.cssText =
-            "display:flex;flex-direction:column;gap:6px;flex:1 1 auto;min-height:0;overflow-y:auto;padding-right:4px;padding-bottom:24px;";
-          savedMapsView.append(mapsList);
-
-          const loadSavedMapsList = async () => {
-            mapsListCount.textContent = "Loading saved maps from GCS...";
-            try {
-              const res = await fetchHitachiSidecar("/api/maps");
-              if (!res.ok) throw new Error(`HTTP ${res.status}`);
-              const data = await res.json();
-              const maps: any[] = Array.isArray(data?.maps) ? data.maps : [];
-              mapsListCount.textContent = `${maps.length} saved map${maps.length === 1 ? "" : "s"} in GCS`;
-              mapsList.replaceChildren();
-
-              if (maps.length === 0) {
-                const empty = document.createElement("div");
-                empty.style.cssText =
-                  "padding:24px 12px;text-align:center;color:hsl(var(--muted-foreground));font-size:11.5px;";
-                empty.textContent = "No maps saved yet. Save your current map above to share a private IAP link.";
-                mapsList.append(empty);
-                return;
-              }
-
-              for (const item of maps) {
-                const card = document.createElement("div");
-                card.style.cssText =
-                  "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border:1px solid hsl(var(--border)/0.8);border-radius:6px;background:hsl(var(--card));";
-
-                const info = document.createElement("div");
-                info.style.cssText = "display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;";
-
-                const mTitle = document.createElement("div");
-                mTitle.textContent = item.name || item.slug;
-                mTitle.style.cssText =
-                  "font-size:12px;font-weight:600;color:hsl(var(--foreground));white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
-
-                const dateStr = item.updatedAt
-                  ? new Date(item.updatedAt).toLocaleDateString(undefined, {
-                      month: "short",
-                      day: "numeric",
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    })
-                  : "";
-                const subParts = [
-                  item.author && item.author !== "unknown" ? item.author : null,
-                  item.layerCount != null ? `${item.layerCount} layers` : null,
-                  dateStr || null,
-                ].filter(Boolean);
-
-                const mSub = document.createElement("div");
-                mSub.textContent = subParts.join(" • ");
-                mSub.style.cssText =
-                  "font-size:10px;color:hsl(var(--muted-foreground));white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
-
-                info.append(mTitle, mSub);
-
-                const actions = document.createElement("div");
-                actions.style.cssText = "display:flex;align-items:center;gap:4px;flex-shrink:0;";
-
-                const openBtn = document.createElement("button");
-                openBtn.type = "button";
-                openBtn.textContent = "Open";
-                openBtn.style.cssText =
-                  "padding:3px 8px;font-size:10.5px;font-weight:600;border-radius:4px;cursor:pointer;background:hsl(var(--primary));color:hsl(var(--primary-foreground));border:1px solid hsl(var(--primary));";
-                openBtn.onclick = async () => {
-                  const prev = openBtn.textContent;
-                  openBtn.textContent = "...";
-                  openBtn.disabled = true;
-                  try {
-                    installHitachiCloudSigner();
-                    const projectUrl = resolveProjectJsonFetchUrl(item.slug);
-                    if (typeof api.openProjectFromUrl === "function") {
-                      await api.openProjectFromUrl(projectUrl);
-                    } else {
-                      window.location.href = buildMapShareUrl(item.slug);
-                    }
-                  } catch (err) {
-                    console.error("[Hitachi Plugin] Failed to open map", err);
-                    const detail = err instanceof Error ? err.message : String(err);
-                    alert(`Failed to open saved map "${item.name || item.slug}": ${detail}`);
-                  } finally {
-                    openBtn.textContent = prev;
-                    openBtn.disabled = false;
-                  }
-                };
-
-                const copyBtn = document.createElement("button");
-                copyBtn.type = "button";
-                copyBtn.textContent = "🔗 Link";
-                copyBtn.title = "Copy private share link to clipboard";
-                copyBtn.style.cssText =
-                  "padding:3px 7px;font-size:10.5px;font-weight:500;border-radius:4px;cursor:pointer;background:hsl(var(--secondary));color:hsl(var(--secondary-foreground));border:1px solid hsl(var(--border));";
-                copyBtn.onclick = async () => {
-                  const shareUrl = buildMapShareUrl(item.slug);
-                  try {
-                    await navigator.clipboard.writeText(shareUrl);
-                    copyBtn.textContent = "✓ Copied";
-                    setTimeout(() => {
-                      copyBtn.textContent = "🔗 Link";
-                    }, 1600);
-                  } catch {
-                    prompt("Copy private map link:", shareUrl);
-                  }
-                };
-
-                const delBtn = document.createElement("button");
-                delBtn.type = "button";
-                delBtn.textContent = "✕";
-                delBtn.title = "Delete saved map from GCS";
-                delBtn.style.cssText =
-                  "padding:3px 6px;font-size:10px;border-radius:4px;cursor:pointer;background:transparent;color:hsl(var(--muted-foreground));border:1px solid transparent;";
-                delBtn.onclick = async () => {
-                  if (!confirm(`Delete saved map "${item.name || item.slug}" from GCS?`)) return;
-                  try {
-                    const delRes = await fetchHitachiSidecar(`/api/maps/${encodeURIComponent(item.slug)}`, {
-                      method: "DELETE",
-                    });
-                    if (delRes.ok) {
-                      void loadSavedMapsList();
-                    }
-                  } catch (err) {
-                    console.error("[Hitachi Plugin] Failed to delete map", err);
-                  }
-                };
-
-                actions.append(openBtn, copyBtn, delBtn);
-                card.append(info, actions);
-                mapsList.append(card);
-              }
-            } catch (err) {
-              mapsListCount.textContent = "Could not connect to /api/maps";
-              console.warn("[Hitachi Plugin] Saved maps list error:", err);
-            }
-          };
-
-          saveMapBtn.onclick = async () => {
-            const state = useAppStore.getState();
-            const rawTitle =
-              mapNameInput.value.trim() ||
-              (state.projectName && state.projectName !== "Untitled Project" ? state.projectName : "");
-            if (!rawTitle) {
-              mapNameInput.focus();
-              saveStatus.style.display = "block";
-              saveStatus.style.color = "hsl(var(--destructive))";
-              saveStatus.textContent = "Enter a name for the map first.";
-              return;
-            }
-            const slug = slugifyMapName(rawTitle);
-            if (!slug) {
-              saveStatus.style.display = "block";
-              saveStatus.style.color = "hsl(var(--destructive))";
-              saveStatus.textContent = "Map name must contain letters or numbers.";
-              return;
-            }
-
-            const prevLabel = saveMapBtn.textContent;
-            saveMapBtn.textContent = "Saving...";
-            saveMapBtn.disabled = true;
-            try {
-              const snapshot =
-                typeof api.getProjectSnapshot === "function"
-                  ? api.getProjectSnapshot()
-                  : projectFromStore(state as any);
-              const namedProject = { ...snapshot, name: rawTitle };
-              const jsonBody = serializeProject(namedProject);
-
-              const res = await fetchHitachiSidecar(`/api/maps/${encodeURIComponent(slug)}`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: jsonBody,
-              });
-              if (!res.ok) {
-                const errData = await res.json().catch(() => ({}));
-                throw new Error(errData?.detail || `HTTP ${res.status}`);
-              }
-
-              const shareUrl = buildMapShareUrl(slug);
-              let copied = false;
-              try {
-                await navigator.clipboard.writeText(shareUrl);
-                copied = true;
-              } catch {
-                // Clipboard may be blocked outside user gesture in some contexts
-              }
-
-              saveStatus.style.display = "block";
-              saveStatus.style.color = "hsl(var(--primary))";
-              saveStatus.textContent = copied
-                ? `✓ Saved "${rawTitle}" & copied private link to clipboard!`
-                : `✓ Saved! Share link: ${shareUrl}`;
-              mapNameInput.value = "";
-              void loadSavedMapsList();
-            } catch (err) {
-              saveStatus.style.display = "block";
-              saveStatus.style.color = "hsl(var(--destructive))";
-              saveStatus.textContent = `Save failed: ${err instanceof Error ? err.message : String(err)}`;
-            } finally {
-              saveMapBtn.textContent = prevLabel;
-              saveMapBtn.disabled = false;
-            }
-          };
-
-          refreshMapsBtn.onclick = () => {
-            void loadSavedMapsList();
-          };
-
-          const updateActiveTab = (tab: "layers" | "maps") => {
-            activePanelTab = tab;
-            styleTabBtn(layersTabBtn, tab === "layers");
-            styleTabBtn(mapsTabBtn, tab === "maps");
-            layersView.style.display = tab === "layers" ? "flex" : "none";
-            savedMapsView.style.display = tab === "maps" ? "flex" : "none";
-            if (tab === "maps") {
-              const currName = useAppStore.getState().projectName;
-              if (!mapNameInput.value && currName && currName !== "Untitled Project") {
-                mapNameInput.value = currName;
-              }
-              void loadSavedMapsList();
-            }
-          };
-
-          layersTabBtn.onclick = () => updateActiveTab("layers");
-          mapsTabBtn.onclick = () => updateActiveTab("maps");
-
-          updateActiveTab(activePanelTab);
           renderDatasets();
           container.append(panel);
 

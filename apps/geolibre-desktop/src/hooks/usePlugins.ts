@@ -1,4 +1,4 @@
-import { BUILT_IN_PLUGINS } from "@geolibre/plugins/builtin-plugins";
+import { BUILT_IN_PLUGINS, installHitachiCloudSigner } from "@geolibre/plugins/builtin-plugins";
 import { builtInPluginMetadata } from "@geolibre/plugins/builtin-plugin-metadata";
 import { configureHostPluginModule as configureBuiltInPluginModule } from "../lib/configure-plugin-module";
 import { setOverpassEndpoint } from "@geolibre/plugins/osm-downloader-api";
@@ -1408,6 +1408,7 @@ const appApiHost: AppApiHost = {
 export function createAppAPI(
   mapControllerRef?: RefObject<MapEngine | null>,
 ): ReturnType<typeof buildAppAPI> {
+  installHitachiCloudSigner();
   return buildAppAPI(mapControllerRef, appApiHost);
 }
 

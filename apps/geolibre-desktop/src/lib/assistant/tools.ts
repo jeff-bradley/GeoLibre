@@ -1,6 +1,8 @@
 import {
   DEFAULT_LAYER_STYLE,
   OPENFREEMAP_BASEMAPS,
+  extractSqlParameterIds,
+  interpolateSqlParameters,
   useAppStore,
   type GeoLibreLayer,
   type MapViewState,
@@ -16,6 +18,7 @@ import { z } from "zod";
 import { projectedGeoJsonCrs } from "../crs-utils";
 import { consoleDeps, runConsoleCode } from "../pyodide/pyodide-console";
 import { cleanStatement, maskSqlLiterals, runSqlQuery } from "../sql-workspace";
+import { sqlQueryLayerMetadata } from "../sql-query-layer";
 import { createXyzTileUrlTemplate } from "../xyz-url";
 import { findNamedTileBasemap, NAMED_TILE_BASEMAPS } from "./basemaps";
 import {
@@ -450,13 +453,17 @@ export function createHostAssistantTools(deps: AssistantToolDeps): Tool[] {
   const runSql = tool({
     name: "run_sql",
     description:
-      "Run a single read-only DuckDB Spatial SQL statement against the loaded layers (use the SQL table names from list_layers) and/or remote files. Returns column names, the row count, and a small preview. Set add_as_layer to add a geometry result to the map. A geometry result that reads no layer, table or file comes back with geometrySource 'literal' and a warning: its geometry was typed into the SQL, so never present it as data.",
+      "Run a single read-only DuckDB Spatial SQL statement against the loaded layers (use the SQL table names from list_layers) and/or remote files. Supports {{param_id}} placeholders referencing App Controls created with add_app_control; when add_as_layer is true and the SQL uses {{param_id}} (or as_query_layer is true), the layer is added as a live reactive SQL query layer that auto-updates whenever those App Controls change. Returns column names, the row count, and a small preview.",
     inputSchema: z.object({
-      sql: z.string().describe("A single SELECT statement (no trailing semicolon needed)."),
+      sql: z.string().describe("A single SELECT/WITH statement (no trailing semicolon needed). May include unquoted {{param_id}} placeholders for App Controls."),
       add_as_layer: z
         .boolean()
         .optional()
         .describe("When the result has geometry, add it to the map as a new layer."),
+      as_query_layer: z
+        .boolean()
+        .optional()
+        .describe("Persist the SQL as a refreshable/reactive query layer (automatically enabled when sql uses {{param_id}})."),
       layer_name: z
         .string()
         .optional()
@@ -466,7 +473,15 @@ export function createHostAssistantTools(deps: AssistantToolDeps): Tool[] {
       if (!isReadOnlySql(input.sql)) {
         throw new Error("Only read-only SELECT/WITH queries are allowed.");
       }
-      const result = await runSqlQuery(input.sql, store().layers);
+      const parameterIds = extractSqlParameterIds(input.sql);
+      const effectiveSql =
+        parameterIds.length > 0
+          ? interpolateSqlParameters(
+              input.sql,
+              new Map(store().appParameters.map((p) => [p.id, p] as const)),
+            )
+          : input.sql;
+      const result = await runSqlQuery(effectiveSql, store().layers);
       // An empty source list means the query reads no layer, table or file, so
       // its geometry was typed into the SQL (ST_Point(...), a WKT literal)
       // rather than queried. Still allowed, since "drop a point at Bangkok" is a
@@ -474,16 +489,39 @@ export function createHostAssistantTools(deps: AssistantToolDeps): Tool[] {
       // mistakes the result for real data (issue #2582).
       const literalGeometry = Boolean(result.geojson) && result.dataSources?.length === 0;
       let addedLayerId: string | null = null;
+      const isReactiveQueryLayer = parameterIds.length > 0 || Boolean(input.as_query_layer);
       if (input.add_as_layer && result.geojson) {
-        addedLayerId = store().addGeoJsonLayer(
-          input.layer_name?.trim() || "SQL result",
-          result.geojson,
-        );
-        if (literalGeometry) {
-          const layer = store().layers.find((entry) => entry.id === addedLayerId);
-          store().updateLayer(addedLayerId, {
-            metadata: { ...layer?.metadata, [SQL_GEOMETRY_SOURCE_METADATA_KEY]: "literal" },
-          });
+        if (isReactiveQueryLayer) {
+          addedLayerId = store().addGeoJsonLayer(
+            input.layer_name?.trim() || "SQL result",
+            result.geojson,
+            undefined,
+            null,
+            {
+              metadata: {
+                ...sqlQueryLayerMetadata(input.sql),
+                ...(literalGeometry ? { [SQL_GEOMETRY_SOURCE_METADATA_KEY]: "literal" } : {}),
+              },
+              derivation: {
+                kind: "sql-query",
+                engine: "duckdb",
+                sql: input.sql,
+                ...(parameterIds.length > 0 ? { parameterIds } : {}),
+                autoUpdate: parameterIds.length > 0,
+              },
+            },
+          );
+        } else {
+          addedLayerId = store().addGeoJsonLayer(
+            input.layer_name?.trim() || "SQL result",
+            result.geojson,
+          );
+          if (literalGeometry) {
+            const layer = store().layers.find((entry) => entry.id === addedLayerId);
+            store().updateLayer(addedLayerId, {
+              metadata: { ...layer?.metadata, [SQL_GEOMETRY_SOURCE_METADATA_KEY]: "literal" },
+            });
+          }
         }
       }
       return json({
