@@ -6,6 +6,10 @@ import {
 import type { GeoLibreAppAPI, GeoLibrePlugin } from "../types";
 import { installHitachiCloudSigner } from "./gcs-protocol";
 import {
+  addCatalogDatasetFormatToMap,
+  ensurePortolanCatalogLoaded,
+} from "./maplibreHitachiEnergyPlugin";
+import {
   findReachablePlantsForDatacenter,
   isRoutingEngineReady,
   listNearbySubstationsForDatacenter,
@@ -1331,6 +1335,55 @@ function registerHitachiRoutingAssistantTools(api: GeoLibreAppAPI): () => void {
   };
 }
 
+// Ordered bottom-to-top so transmission lines draw beneath substations, power plants, and data centers.
+const GRID_ROUTING_CONTEXT_LAYER_IDS = [
+  "e_transln",
+  "e_substn",
+  "e_plants",
+  "vs_data_cntrs",
+] as const;
+
+let contextLayersInFlight: Promise<void> | null = null;
+
+async function ensureGridRoutingContextLayers(api: GeoLibreAppAPI): Promise<void> {
+  if (!api.getMap?.()) return;
+  if (contextLayersInFlight) return contextLayersInFlight;
+
+  contextLayersInFlight = (async () => {
+    try {
+      const loaded = await ensurePortolanCatalogLoaded();
+      if (!loaded || loaded.datasets.length === 0) return;
+
+      for (const id of GRID_ROUTING_CONTEXT_LAYER_IDS) {
+        const dataset = loaded.datasets.find((ds: any) => ds?.id === id);
+        if (!dataset) continue;
+
+        const existingLayers = useAppStore.getState().layers;
+        const alreadyLoaded = existingLayers.some((l) => {
+          const nameMatch = l.name?.toLowerCase() === String(dataset.title ?? "").toLowerCase();
+          const url = String((l.source as any)?.url ?? (l.metadata as any)?.sourceUrl ?? "").toLowerCase();
+          return nameMatch || url.includes(`/${id}/`) || url.includes(`/${id}.`);
+        });
+        if (alreadyLoaded) continue;
+
+        const pmtilesFmt =
+          dataset.formats?.find(
+            (f: any) => f?.label === "Vector Tiles" || f?.layer?.type === "pmtiles",
+          ) ?? dataset.formats?.[0];
+        if (!pmtilesFmt) continue;
+
+        await addCatalogDatasetFormatToMap(api, dataset, pmtilesFmt);
+      }
+    } catch (err) {
+      console.warn("[Hitachi Grid Routing] Failed to auto-load context layers:", err);
+    } finally {
+      contextLayersInFlight = null;
+    }
+  })();
+
+  return contextLayersInFlight;
+}
+
 export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
   id: HITACHI_ROUTING_PLUGIN_ID,
   name: "Hitachi Grid Routing",
@@ -1340,6 +1393,7 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
   activate(api: GeoLibreAppAPI) {
     installHitachiCloudSigner();
     ensureOnMapRouteSwitcher(api);
+    void ensureGridRoutingContextLayers(api);
     unregisterRoutingAssistantTools?.();
     unregisterRoutingAssistantTools = registerHitachiRoutingAssistantTools(api);
 
