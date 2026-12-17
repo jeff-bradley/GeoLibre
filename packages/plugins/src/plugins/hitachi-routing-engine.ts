@@ -16,9 +16,32 @@ const ROUTING_BLOBS: Record<string, string> = {
 
 let customSqlRunnerForTests: HitachiRoutingSqlRunner | null = null;
 let routingEngineWarmed = false;
+let warmupInFlight: Promise<void> | null = null;
 
 export function isRoutingEngineReady(): boolean {
   return routingEngineWarmed;
+}
+
+/**
+ * Eagerly boots DuckDB-WASM, `spatial`, `duckrouting`, and signs the routing
+ * Parquet views in the background when the Hitachi Grid Routing plugin opens.
+ */
+export function warmupRoutingEngine(): Promise<void> {
+  if (routingEngineWarmed) return Promise.resolve();
+  if (warmupInFlight) return warmupInFlight;
+  const g = globalThis as unknown as { __hitachiRunRoutingSql?: HitachiRoutingSqlRunner };
+  if (!customSqlRunnerForTests && typeof g.__hitachiRunRoutingSql !== "function") {
+    return Promise.resolve();
+  }
+  warmupInFlight = execRoutingSql("SELECT 1 AS ready")
+    .then(() => undefined)
+    .catch((err) => {
+      console.warn("[Hitachi Grid Routing] Background WASM warmup failed:", err);
+    })
+    .finally(() => {
+      warmupInFlight = null;
+    });
+  return warmupInFlight;
 }
 
 export function __setHitachiRoutingSqlRunnerForTests(runner: HitachiRoutingSqlRunner | null): void {

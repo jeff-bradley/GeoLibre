@@ -21,6 +21,7 @@ import {
   snapClickToNearestDatacenter,
   snapClickToNearestPlant,
   snapClickToNearestSubstation,
+  warmupRoutingEngine,
   type DatacenterSearchItem,
   type GridRoutingResult,
   type NearbySubstationCandidate,
@@ -1393,7 +1394,10 @@ export const maplibreHitachiRoutingPlugin: GeoLibrePlugin = {
   activate(api: GeoLibreAppAPI) {
     installHitachiCloudSigner();
     ensureOnMapRouteSwitcher(api);
-    void ensureGridRoutingContextLayers(api);
+    if (api.getMap?.()) {
+      void ensureGridRoutingContextLayers(api);
+      void warmupRoutingEngine();
+    }
     unregisterRoutingAssistantTools?.();
     unregisterRoutingAssistantTools = registerHitachiRoutingAssistantTools(api);
 
