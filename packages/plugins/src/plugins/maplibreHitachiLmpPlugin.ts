@@ -347,10 +347,11 @@ export const maplibreHitachiLmpPlugin: GeoLibrePlugin = {
       if (!map || typeof map.getLayer !== "function" || !map.getLayer(circleId)) return;
 
       const storeLayer = findExistingStoreLayer();
+      const style = storeLayer?.style as any;
       const layerOpacity = storeLayer?.opacity ?? 1;
       const fillOpacity = Math.max(
         0,
-        Math.min(1, layerOpacity * Number((storeLayer?.style as any)?.fillOpacity ?? 0.9)),
+        Math.min(1, layerOpacity * Number(style?.fillOpacity ?? 0.9)),
       );
       const colorExpr = buildFeatureStateColorExpression(storeLayer, activeStopValues);
 
@@ -368,6 +369,44 @@ export const maplibreHitachiLmpPlugin: GeoLibrePlugin = {
           Math.min(1, layerOpacity * 0.75),
           0,
         ]);
+        if (style?.proportionalSizeEnabled) {
+          const propName = String(style?.proportionalSizeProperty ?? "").toLowerCase();
+          if (
+            !propName ||
+            propName === "lmp" ||
+            propName === "congestion" ||
+            propName === "loss" ||
+            propName === "metric_val"
+          ) {
+            const minV = Number.isFinite(Number(style.proportionalSizeMinValue))
+              ? Number(style.proportionalSizeMinValue)
+              : 0;
+            const rawMaxV = Number.isFinite(Number(style.proportionalSizeMaxValue))
+              ? Number(style.proportionalSizeMaxValue)
+              : 150;
+            const maxV = rawMaxV > minV ? rawMaxV : minV + 10;
+            const minR = Number.isFinite(Number(style.proportionalSizeMinRadius))
+              ? Math.max(1, Number(style.proportionalSizeMinRadius))
+              : 3;
+            const maxR = Number.isFinite(Number(style.proportionalSizeMaxRadius))
+              ? Math.max(minR, Number(style.proportionalSizeMaxRadius))
+              : 16;
+            map.setPaintProperty(circleId, "circle-radius", [
+              "interpolate",
+              ["linear"],
+              ["coalesce", ["feature-state", "metric_val"], minV],
+              minV,
+              minR,
+              maxV,
+              maxR,
+            ]);
+          }
+        } else {
+          const baseRadius = Number.isFinite(Number(style?.pointRadius))
+            ? Math.max(1, Number(style.pointRadius))
+            : 4.5;
+          map.setPaintProperty(circleId, "circle-radius", baseRadius);
+        }
       } catch {
         // Style may still be transitioning
       }
@@ -782,6 +821,12 @@ export const maplibreHitachiLmpPlugin: GeoLibrePlugin = {
         (layer.style as any)?.strokeColor,
         (layer.style as any)?.strokeWidth,
         (layer.style as any)?.vectorStyleStops,
+        (layer.style as any)?.proportionalSizeEnabled,
+        (layer.style as any)?.proportionalSizeProperty,
+        (layer.style as any)?.proportionalSizeMinValue,
+        (layer.style as any)?.proportionalSizeMaxValue,
+        (layer.style as any)?.proportionalSizeMinRadius,
+        (layer.style as any)?.proportionalSizeMaxRadius,
       ]);
       if (sig !== prevStyleSig) {
         prevStyleSig = sig;
