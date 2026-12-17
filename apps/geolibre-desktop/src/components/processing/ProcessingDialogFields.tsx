@@ -2,11 +2,17 @@
 
 import type { GeoLibreLayer } from "@geolibre/core";
 import { normalizeVectorOutputFormat, type WhiteboxToolParameter } from "@geolibre/processing";
+import {
+  MAX_WASM_BINARY_INPUT_BYTES,
+  MAX_WASM_RASTER_INPUT_BYTES,
+  wasmByteLimitError,
+} from "@geolibre/processing/wasm-input-limits";
 import { Button, Input, Label, Select } from "@geolibre/ui";
 import { ChevronDown, ChevronUp, FolderOpen, Save, Scan, SquareDashed } from "lucide-react";
 import { type ChangeEvent, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  FileTooLargeError,
   isTauri,
   openLocalDataFileWithFallback,
   openLocalDataFilesWithFallback,
@@ -14,6 +20,7 @@ import {
   pickLocalPathsWithFallback,
   pickSavePathWithFallback,
 } from "../../lib/tauri-io";
+import { notify } from "../../lib/notify";
 import { layersForSubsetUrl } from "../../lib/subset-tool-url";
 import {
   DISTANCE_UNITS,
@@ -26,7 +33,7 @@ import {
   parameterKind,
 } from "../../lib/whitebox-param-kind";
 import { canUseLayerForParameter } from "../../lib/whitebox-layer-inputs";
-import { CrsPickerInput } from "./CrsPickerInput";
+import { CrsField } from "../crs/CrsField";
 import {
   whiteboxParameterLabel,
   humanizeParameterName,
@@ -279,7 +286,14 @@ export function ParameterField({
         // unrelated systems, so this field gets the searchable CRS list instead
         // (GeoLibre#1538). Placed ahead of isPathParameter so an epsg
         // description that happens to mention a file can't shadow the picker.
-        <CrsPickerInput id={`whitebox-${param.name}`} value={valueText} onChange={onChange} />
+        <CrsField
+          id={`whitebox-${param.name}`}
+          value={valueText}
+          onChange={onChange}
+          title={label}
+          valueFormat="code"
+          inputMode="numeric"
+        />
       ) : onUseMapExtent ? (
         // Checked before the path/data-input branches: once isMapExtentParameter
         // has identified this bbox field, the "Use map extent" affordance should
@@ -873,18 +887,32 @@ function PathBrowseButton({
         return;
       }
       if (!isTauri() && onPickFiles) {
-        const picked = await openLocalDataFilesWithFallback({
-          accept: acceptForParameter(param),
-          filters,
-          readBinary: true,
-        });
-        if (picked.length > 0) {
-          onPickFiles(
-            picked.map((file) => ({
-              fileName: file.path,
-              bytes: new Uint8Array(file.data),
-            })),
-          );
+        const kind = parameterKind(param);
+        const maxBytes =
+          kind === "raster_in" ? MAX_WASM_RASTER_INPUT_BYTES : MAX_WASM_BINARY_INPUT_BYTES;
+        try {
+          const picked = await openLocalDataFilesWithFallback({
+            accept: acceptForParameter(param),
+            filters,
+            readBinary: true,
+            maxBytes,
+          });
+          if (picked.length > 0) {
+            onPickFiles(
+              picked.map((file) => ({
+                fileName: file.path,
+                bytes: new Uint8Array(file.data),
+              })),
+            );
+          }
+        } catch (error) {
+          if (error instanceof FileTooLargeError) {
+            notify.error(wasmByteLimitError(param.name, error.size, maxBytes).message, {
+              dedupeKey: `whitebox-input-limit:${param.name}`,
+            });
+            return;
+          }
+          throw error;
         }
       }
       return;
@@ -905,13 +933,27 @@ function PathBrowseButton({
     // WASM runner. (Skipped under Tauri, where null just means the user
     // cancelled the native dialog, and for directory parameters.)
     if (!isTauri() && onPickFile && !isDirectoryParameter(param)) {
-      const picked = await openLocalDataFileWithFallback({
-        accept: acceptForParameter(param),
-        filters,
-        readBinary: true,
-      });
-      if (picked?.data) {
-        onPickFile(picked.path, new Uint8Array(picked.data));
+      const kind = parameterKind(param);
+      const maxBytes =
+        kind === "raster_in" ? MAX_WASM_RASTER_INPUT_BYTES : MAX_WASM_BINARY_INPUT_BYTES;
+      try {
+        const picked = await openLocalDataFileWithFallback({
+          accept: acceptForParameter(param),
+          filters,
+          readBinary: true,
+          maxBytes,
+        });
+        if (picked?.data) {
+          onPickFile(picked.path, new Uint8Array(picked.data));
+        }
+      } catch (error) {
+        if (error instanceof FileTooLargeError) {
+          notify.error(wasmByteLimitError(param.name, error.size, maxBytes).message, {
+            dedupeKey: `whitebox-input-limit:${param.name}`,
+          });
+          return;
+        }
+        throw error;
       }
     }
   };

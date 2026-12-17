@@ -35,9 +35,15 @@ import {
   Table2,
   X,
 } from "lucide-react";
+import { useResolvedGeocoderConfig } from "../../hooks/useResolvedGeocoderConfig";
 import { formatLatLon, parseLatLon } from "../../lib/coordinates";
 import { parseGridReference } from "../../lib/grid-reference";
 import { type H3CellMatch, parseH3Cell } from "../../lib/h3-search";
+import {
+  activeSearchEpsgCode,
+  looksLikeProjectedCoordinate,
+  parseProjectedCoordinate,
+} from "../../lib/projected-coordinate";
 import {
   type FeatureSearchGroup,
   type FeatureSearchMatch,
@@ -150,7 +156,7 @@ export function LayerPanelPlaceSearch({
   // longer be the one it made.
   const ownedSelection = useRef<OwnedSelection | null>(null);
 
-  const geocoderConfig = useMemo(() => resolveGeocoderConfig(geocodingPrefs), [geocodingPrefs]);
+  const geocoderConfig = useResolvedGeocoderConfig(geocodingPrefs);
   const activeLocator =
     geocoderConfig.providerId === "arcgis-locator" ? geocoderConfig.locator : undefined;
   const structuredFields = useMemo(
@@ -332,6 +338,53 @@ export function LayerPanelPlaceSearch({
       setStatus("idle");
       setOpen(true);
       return;
+    }
+    const storeState = useAppStore.getState();
+    const defaultEpsgCode = activeSearchEpsgCode(
+      storeState.preferences,
+      storeState.primaryRenderer,
+    );
+    if (looksLikeProjectedCoordinate(trimmed, defaultEpsgCode)) {
+      let cancelled = false;
+      let handle: ReturnType<typeof setTimeout> | undefined;
+      abortRef.current?.abort();
+      setPlaceRows([]);
+      setStatus("loading");
+      void parseProjectedCoordinate(trimmed, { defaultEpsgCode })
+        .catch(() => null)
+        .then((projected) => {
+          if (cancelled || settledQuery.current !== null) return;
+          if (projected) {
+            setPlaceRows([
+              {
+                kind: "coordinate",
+                match: {
+                  lat: projected.lat,
+                  lon: projected.lon,
+                  displayName: projected.displayName,
+                  score: null,
+                },
+              },
+            ]);
+            setStatus("idle");
+            setOpen(true);
+            return;
+          }
+          if (requiresStructured) {
+            setPlaceRows([]);
+            setStatus("idle");
+            if (document.activeElement === inputRef.current) setOpen(true);
+            return;
+          }
+          handle = setTimeout(() => {
+            if (cancelled || settledQuery.current !== null) return;
+            void runSearch(trimmed);
+          }, debounceMs);
+        });
+      return () => {
+        cancelled = true;
+        if (handle !== undefined) clearTimeout(handle);
+      };
     }
     // A multi-field-only organization locator has no single-line field to
     // search with a plain string; surface the structured form prompt instead

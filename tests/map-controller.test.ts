@@ -174,7 +174,14 @@ function makeFakeMap(initialBasemapLayers: string[] = ["basemap-bg"]): {
     },
     getLayoutProperty: (id: string, key: string) =>
       (layers.get(id)?.layout as Record<string, unknown> | undefined)?.[key],
-    setLayerZoomRange: record("setLayerZoomRange"),
+    setLayerZoomRange: (id: string, minzoom: number, maxzoom: number) => {
+      const spec = layers.get(id);
+      if (spec) {
+        spec.minzoom = minzoom;
+        spec.maxzoom = maxzoom;
+      }
+      calls.push({ method: "setLayerZoomRange", args: [id, minzoom, maxzoom] });
+    },
     // Camera + query helpers used by the controller's public methods.
     project: (lngLat: [number, number]) => ({ x: lngLat[0], y: lngLat[1] }),
     queryRenderedFeatures: (_point?: unknown, opts?: { layers?: string[] }) => {
@@ -194,6 +201,7 @@ function makeFakeMap(initialBasemapLayers: string[] = ["basemap-bg"]): {
       getNorth: () => 50,
     }),
     getZoom: () => zoom,
+    triggerRepaint: () => {},
     getBearing: () => 0,
     getPitch: () => 0,
     getProjection: () => ({ type: "mercator" }),
@@ -1219,6 +1227,331 @@ describe("MapController basemap controls", () => {
     );
     assert.ok(set);
     assert.equal(set.args[2], 0.4);
+  });
+
+  // #3874: an opaque raster basemap above the vector basemap's fill-extrusion
+  // layers covers them visually but not their depth, which clips later 3D
+  // layers. The controller must hide those extrusions while the raster sits
+  // above them, and bring them back once it does not.
+  const basemapRaster = (id: string): GeoLibreLayer =>
+    rasterLayer(id, {
+      metadata: {
+        sourceKind: "maplibre-basemap-control",
+        externalNativeLayer: true,
+        nativeLayerIds: [id],
+        sourceIds: [`${id}-source`],
+      },
+    });
+
+  const addStyleLayer = (fake: FakeMap, id: string, type: string, beforeId?: string) => {
+    fake.layers.set(id, { id, type, paint: {}, layout: {} });
+    if (beforeId) fake.order.splice(fake.order.indexOf(beforeId), 0, id);
+    else fake.order.push(id);
+  };
+
+  const visibilityOf = (fake: FakeMap, id: string): unknown => {
+    const layer = fake.layers.get(id);
+    if (!layer) return undefined;
+    const layout = layer.layout as { visibility?: unknown } | undefined;
+    return layout?.visibility ?? "visible";
+  };
+
+  it("hides basemap extrusions under an opaque raster basemap", () => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "building-3d", "fill-extrusion");
+    const controller = controllerWith(map);
+
+    controller.syncLayers([basemapRaster("osm-standard")]);
+
+    // No beforeId -> the raster lands on top of the extrusion.
+    assert.deepEqual(fake.order, ["basemap-bg", "building-3d", "osm-standard"]);
+    assert.equal(visibilityOf(fake, "building-3d"), "none");
+    assert.equal(visibilityOf(fake, "basemap-bg"), "visible");
+    assert.equal(visibilityOf(fake, "missing-layer"), undefined);
+  });
+
+  it("restores basemap extrusions when the raster basemap is removed", () => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "building-3d", "fill-extrusion");
+    const controller = controllerWith(map);
+
+    controller.syncLayers([basemapRaster("osm-standard")]);
+    assert.equal(visibilityOf(fake, "building-3d"), "none");
+
+    controller.syncLayers([]);
+    assert.equal(visibilityOf(fake, "building-3d"), "visible");
+  });
+
+  it("restores basemap extrusions when the raster basemap is hidden", () => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "building-3d", "fill-extrusion");
+    const controller = controllerWith(map);
+
+    const raster = basemapRaster("osm-standard");
+    controller.syncLayers([raster]);
+    assert.equal(visibilityOf(fake, "building-3d"), "none");
+
+    controller.syncLayers([{ ...raster, visible: false }]);
+    assert.equal(visibilityOf(fake, "building-3d"), "visible");
+  });
+
+  it("keeps extrusions visible when the raster sits below them", () => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "building-3d", "fill-extrusion");
+    const controller = controllerWith(map);
+    const raster = basemapRaster("osm-standard");
+    // Basemaps panel before_id -> the raster is inserted under the extrusion.
+    raster.beforeId = "building-3d";
+
+    controller.syncLayers([raster]);
+
+    assert.ok(
+      fake.order.indexOf("osm-standard") < fake.order.indexOf("building-3d"),
+      "raster below extrusion",
+    );
+    assert.equal(visibilityOf(fake, "building-3d"), "visible");
+  });
+
+  it("keeps extrusions visible under a translucent raster basemap", () => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "building-3d", "fill-extrusion");
+    const controller = controllerWith(map);
+    const raster = basemapRaster("osm-standard");
+    raster.opacity = 0.5;
+
+    controller.syncLayers([raster]);
+
+    assert.equal(visibilityOf(fake, "building-3d"), "visible");
+  });
+
+  it("updates extrusion occlusion when story playback fades the raster basemap", () => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "building-3d", "fill-extrusion");
+    const controller = controllerWith(map);
+    const raster = basemapRaster("osm-standard");
+
+    controller.syncLayers([raster]);
+    assert.equal(visibilityOf(fake, "building-3d"), "none");
+
+    // Fading the raster out during story playback restores the buildings immediately.
+    controller.setStoryLayerOpacity("osm-standard", 0);
+    assert.equal(visibilityOf(fake, "building-3d"), "visible");
+
+    // A later sync while the story fade is active keeps buildings visible.
+    controller.syncLayers([raster]);
+    assert.equal(visibilityOf(fake, "building-3d"), "visible");
+
+    // Fading back to opaque (or restoring styles) hides the buildings again.
+    controller.setStoryLayerOpacity("osm-standard", 1);
+    assert.equal(visibilityOf(fake, "building-3d"), "none");
+
+    controller.setStoryLayerOpacity("osm-standard", 0.4);
+    assert.equal(visibilityOf(fake, "building-3d"), "visible");
+    controller.restoreLayerStyles();
+    assert.equal(visibilityOf(fake, "building-3d"), "none");
+  });
+
+  it("ignores raster basemaps outside their zoom range and updates on zoom crossings", () => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "building-3d", "fill-extrusion");
+    const controller = controllerWith(map);
+    const raster = basemapRaster("osm-standard");
+    raster.style = { ...raster.style, minZoom: 10, maxZoom: 16 };
+
+    // Default fake zoom is 4 (below minZoom 10), so the raster does not render.
+    controller.syncLayers([raster]);
+    assert.equal(visibilityOf(fake, "building-3d"), "visible");
+
+    // Crossing into [10, 16) hides the extrusions.
+    fake.setZoom(12);
+    fake.emit("zoom");
+    assert.equal(visibilityOf(fake, "building-3d"), "none");
+
+    // Crossing past maxZoom (exclusive in MapLibre) restores them.
+    fake.setZoom(16);
+    fake.emit("zoom");
+    assert.equal(visibilityOf(fake, "building-3d"), "visible");
+
+    // Removing the raster detaches the zoom listener cleanly.
+    controller.syncLayers([]);
+    fake.setZoom(12);
+    fake.emit("zoom");
+    assert.equal(visibilityOf(fake, "building-3d"), "visible");
+  });
+
+  it("tracks the default maxZoom 24 boundary when zooming down from 24 to 23", () => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "building-3d", "fill-extrusion");
+    const controller = controllerWith(map);
+
+    // Default raster zoom range is [0, 24), so at zoom 24 it does not render.
+    fake.setZoom(24);
+    controller.syncLayers([basemapRaster("osm-standard")]);
+    assert.equal(visibilityOf(fake, "building-3d"), "visible");
+
+    // Zooming down to 23 enters [0, 24) and hides the occluded extrusion.
+    fake.setZoom(23);
+    fake.emit("zoom");
+    assert.equal(visibilityOf(fake, "building-3d"), "none");
+  });
+
+  // #781: with terrain on, MapLibre does not drape symbol, circle or heatmap
+  // layers, so at high zoom the basemap's labels render through an opaque
+  // raster above them. They must be hidden like the extrusions.
+  it("hides basemap labels, circles and heatmaps under an opaque raster basemap", () => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "road-label", "symbol");
+    addStyleLayer(fake, "poi-dot", "circle");
+    addStyleLayer(fake, "poi-heat", "heatmap");
+    addStyleLayer(fake, "water", "fill");
+    const controller = controllerWith(map);
+    const raster = basemapRaster("usgs-topo");
+
+    controller.syncLayers([raster]);
+    for (const id of ["road-label", "poi-dot", "poi-heat"]) {
+      assert.equal(visibilityOf(fake, id), "none", `${id} hidden`);
+    }
+    // Draped types stay visible: the raster above covers them on terrain too.
+    assert.equal(visibilityOf(fake, "water"), "visible");
+    assert.equal(visibilityOf(fake, "basemap-bg"), "visible");
+
+    controller.syncLayers([{ ...raster, opacity: 0.5 }]);
+    for (const id of ["road-label", "poi-dot", "poi-heat"]) {
+      assert.equal(visibilityOf(fake, id), "visible", `${id} restored`);
+    }
+  });
+
+  it("keeps basemap labels above the raster basemap visible", () => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "road-label", "symbol");
+    const controller = controllerWith(map);
+    const raster = basemapRaster("usgs-topo");
+    raster.beforeId = "road-label";
+
+    controller.syncLayers([raster]);
+
+    assert.ok(fake.order.indexOf("usgs-topo") < fake.order.indexOf("road-label"));
+    assert.equal(visibilityOf(fake, "road-label"), "visible");
+  });
+
+  const waybackRaster = (id: string): GeoLibreLayer =>
+    rasterLayer(id, {
+      metadata: {
+        sourceKind: "esri-wayback-persistent",
+        externalNativeLayer: true,
+        nativeLayerIds: [id],
+        sourceIds: [`${id}-source`],
+        waybackItemUrl:
+          "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/WMTS/1.0.0/default028mm/MapServer/tile/10/{level}/{row}/{col}",
+      },
+    });
+
+  const occludableBasemap = (): { fake: FakeMap; controller: MapController } => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "building-3d", "fill-extrusion");
+    addStyleLayer(fake, "road-label", "symbol");
+    return { fake, controller: controllerWith(map) };
+  };
+
+  const assertBasemapShown = (fake: FakeMap, message: string) => {
+    assert.equal(visibilityOf(fake, "building-3d"), "visible", `${message}: building-3d`);
+    assert.equal(visibilityOf(fake, "road-label"), "visible", `${message}: road-label`);
+  };
+
+  it("keeps the basemap visible under a translucent, hidden or lower Wayback raster", () => {
+    {
+      const { fake, controller } = occludableBasemap();
+      controller.syncLayers([{ ...waybackRaster("wayback-2014"), opacity: 0.5 }]);
+      assertBasemapShown(fake, "translucent");
+    }
+    {
+      const { fake, controller } = occludableBasemap();
+      controller.syncLayers([{ ...waybackRaster("wayback-2014"), visible: false }]);
+      assertBasemapShown(fake, "hidden");
+    }
+    {
+      const { fake, controller } = occludableBasemap();
+      controller.syncLayers([{ ...waybackRaster("wayback-2014"), beforeId: "building-3d" }]);
+      assert.ok(fake.order.indexOf("wayback-2014") < fake.order.indexOf("building-3d"));
+      assertBasemapShown(fake, "below");
+    }
+  });
+
+  it("updates Wayback occlusion when story playback fades the raster", () => {
+    const { fake, controller } = occludableBasemap();
+    controller.syncLayers([waybackRaster("wayback-2014")]);
+    assert.equal(visibilityOf(fake, "road-label"), "none");
+
+    controller.setStoryLayerOpacity("wayback-2014", 0.5, 0);
+    assertBasemapShown(fake, "faded");
+
+    controller.setStoryLayerOpacity("wayback-2014", 1, 0);
+    assert.equal(visibilityOf(fake, "road-label"), "none");
+  });
+
+  it("keeps the basemap visible under an opaque raster with a blend mode", () => {
+    for (const raster of [waybackRaster("wayback-2014"), basemapRaster("usgs-topo")]) {
+      const { fake, controller } = occludableBasemap();
+      controller.syncLayers([{ ...raster, style: { ...raster.style, blendMode: "multiply" } }]);
+      assertBasemapShown(fake, `${raster.id} multiply`);
+    }
+  });
+
+  it("counts an opaque Esri Wayback raster as covering the basemap", () => {
+    const { fake, controller } = occludableBasemap();
+    const wayback = waybackRaster("wayback-2014");
+
+    controller.syncLayers([wayback]);
+    assert.equal(fake.order.at(-1), "wayback-2014");
+    assert.equal(visibilityOf(fake, "building-3d"), "none");
+    assert.equal(visibilityOf(fake, "road-label"), "none");
+
+    controller.syncLayers([{ ...wayback, visible: false }]);
+    assert.equal(visibilityOf(fake, "building-3d"), "visible");
+    assert.equal(visibilityOf(fake, "road-label"), "visible");
+  });
+
+  // The catalog's transparent overlays (labels, traffic, railways, trails)
+  // arrive at opacity 1 like every other raster, but the style and its
+  // buildings show through them, so they must not count as covers.
+  const overlayRaster = (id: string, basemapProvider: string, category: string): GeoLibreLayer => {
+    const raster = basemapRaster(id);
+    return {
+      ...raster,
+      metadata: { ...raster.metadata, basemapId: id, basemapProvider, category },
+    };
+  };
+
+  for (const [id, provider, category] of [
+    ["carto-positron-only-labels", "carto", "Labels"],
+    ["tomtom-traffic-flow-relative", "tomtom", "Traffic"],
+    ["openrailwaymap", "openrailwaymap", "Transport"],
+    ["waymarkedtrails-hiking", "waymarkedtrails", "Outdoor"],
+  ] as const) {
+    it(`keeps extrusions visible under the ${id} overlay at full opacity`, () => {
+      const { map, fake } = makeFakeMap(["basemap-bg"]);
+      addStyleLayer(fake, "building-3d", "fill-extrusion");
+      const controller = controllerWith(map);
+
+      controller.syncLayers([overlayRaster(id, provider, category)]);
+
+      assert.deepEqual(fake.order, ["basemap-bg", "building-3d", id]);
+      assert.equal(visibilityOf(fake, "building-3d"), "visible");
+    });
+  }
+
+  it("still hides extrusions under an opaque raster stacked beneath an overlay", () => {
+    const { map, fake } = makeFakeMap(["basemap-bg"]);
+    addStyleLayer(fake, "building-3d", "fill-extrusion");
+    const controller = controllerWith(map);
+
+    controller.syncLayers([
+      basemapRaster("osm-standard"),
+      overlayRaster("openrailwaymap", "openrailwaymap", "Transport"),
+    ]);
+
+    assert.deepEqual(fake.order, ["basemap-bg", "building-3d", "osm-standard", "openrailwaymap"]);
+    assert.equal(visibilityOf(fake, "building-3d"), "none");
   });
 });
 

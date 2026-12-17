@@ -40,8 +40,11 @@ import {
   managedZoomRangeLayerIds,
   stringSource,
   forgetGeoJsonSourceClusterState,
+  forgetSourceReloadRevision,
   getExternalNativeLayerIds,
   getExternalSourceIds,
+  getRegisteredSymbolStackIds,
+  setRegisteredSymbolStackIds,
 } from "./layer-sync-common";
 import {
   isVectorControlLayer,
@@ -94,6 +97,8 @@ export {
   textFontForMapStyle,
   styleValuesEqual,
   externalSourceIdsFor,
+  nextSourceReloadRevision,
+  normalizeSourceReloadRevision,
 } from "./layer-sync-common";
 
 // Existing importers (MapController, tests) read it from here.
@@ -178,11 +183,19 @@ export function removeLayerFromMap(
   layer?: GeoLibreLayer,
   survivingSourceIds?: ReadonlySet<string>,
 ): void {
-  // Drop cached paint-bridge state so a later layer reusing this id never
-  // skips a fresh opacity/visibility apply against a new bridge.
+  // Drop cached paint-bridge and source-reload state so a later layer reusing
+  // this id in another project never skips a fresh apply or reload.
   appliedBridgeState.delete(layerId);
+  forgetSourceReloadRevision(map, layerId);
   // Ownership is recorded per map, so this is safe (and needed) even when the caller has no layer.
   removeStalePMTilesLineDecorations(map, layerId);
+  const trackedStackIds = getRegisteredSymbolStackIds(map, layerId);
+  if (trackedStackIds) {
+    for (const id of trackedStackIds) {
+      if (map.getLayer(id)) map.removeLayer(id);
+    }
+    setRegisteredSymbolStackIds(map, layerId, new Set());
+  }
   for (const id of [
     ...getExternalNativeLayerIds(layer),
     ...getExternalNativeLayerIds(layer).map(externalExtrusionLayerId),

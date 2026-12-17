@@ -3,6 +3,7 @@
 
 import {
   DEFAULT_PROJECT_PREFERENCES,
+  type GeoArrowBatch,
   type GeoLibreLayer,
   type MapPreferences,
 } from "@geolibre/core";
@@ -27,6 +28,7 @@ import { BASEMAP_LABEL_KEY, clearLayerLabels, publishLayerLabels } from "./layer
 import { mbtilesStyleLayerIds, vectorTileStyleLayerIds } from "./layer-sync";
 import { EDGE_LENGTH_LAYER_ID } from "./edge-lengths";
 import type { ResolvedMapCrs } from "./active-map-crs";
+import type { GeoArrowDeckLayerDescriptor, GeoArrowDeckOverlayHost } from "./geoarrow-deck-layer";
 import {
   MAPLIBRE_CAPABILITIES,
   type BuiltInMapControl,
@@ -83,7 +85,41 @@ export class MapControllerBase {
 
   protected layerIds: string[] = [];
 
+  /** Per-layer snapshot from the last completed sync, used to skip unchanged layers. */
+  protected syncedLayerSnapshots = new Map<
+    string,
+    {
+      layer: GeoLibreLayer;
+      beforeId: string | undefined;
+      geoarrow: GeoArrowBatch | undefined;
+      ellipsoidId: string;
+      zoom: number | undefined;
+      firstNativeLayerId: string | undefined;
+      lastNativeLayerId: string | undefined;
+      renderedViaGeoArrowDeck?: boolean;
+      filterMask?: Uint8Array;
+    }
+  >();
+
+  /** Optional per-controller deck.gl host override for binary GeoArrow rendering. */
+  protected geoArrowDeckHost: GeoArrowDeckOverlayHost | null = null;
+
+  /** Per-layer linked-brush visibility masks (`Uint8Array`) for binary GeoArrow layers. */
+  protected readonly geoArrowFilterMasks = new Map<string, Uint8Array>();
+
+  /** Store layer IDs currently routed through the binary GeoArrow deck.gl overlay. */
+  protected readonly geoArrowDeckLayerIds = new Set<string>();
+
+  /** Latest bottom-to-top binary GeoArrow deck.gl layer descriptors published to the host. */
+  protected geoArrowDeckDescriptors: GeoArrowDeckLayerDescriptor[] = [];
+
+  protected syncedMapInstance: maplibregl.Map | null = null;
+
   protected styleReady = false;
+
+  protected resetLayerSyncCache(): void {
+    this.syncedLayerSnapshots.clear();
+  }
 
   protected controlVisibility: Record<BuiltInMapControl, boolean> = {
     ...DEFAULT_BUILT_IN_CONTROL_VISIBILITY,
@@ -128,9 +164,11 @@ export class MapControllerBase {
     return this.getBasemapStyleLayers().map((layer) => layer.id);
   }
 
-  protected getBasemapStyleLayers(): maplibregl.LayerSpecification[] {
+  protected getBasemapStyleLayers(
+    styleLayers?: readonly maplibregl.LayerSpecification[],
+  ): maplibregl.LayerSpecification[] {
     if (!this.isStyleReady() || !this.map) return [];
-    const map = this.map;
+    const layers = styleLayers ?? this.map.getStyle().layers ?? [];
 
     const userStyleLayerIds = new Set(
       this.syncedLayers.flatMap((layer) => this.getCandidateStyleLayers(layer).map(({ id }) => id)),
@@ -152,7 +190,7 @@ export class MapControllerBase {
     );
     const nonBasemapStyleLayerIds = new Set(NON_BASEMAP_STYLE_LAYER_IDS);
 
-    return (map.getStyle().layers ?? []).filter(
+    return layers.filter(
       (layer) =>
         !userStyleLayerIds.has(layer.id) &&
         !nonBasemapStyleLayerIds.has(layer.id) &&
@@ -224,30 +262,7 @@ export class MapControllerBase {
     }));
   }
 
-  protected getBeforeStyleLayerId(layers: GeoLibreLayer[], layerIndex: number): string | undefined {
-    if (!this.map) return undefined;
-
-    const styleLayerIds =
-      this.map.getLayersOrder?.() ?? (this.map.getStyle().layers ?? []).map(({ id }) => id);
-    for (const layer of layers.slice(layerIndex + 1)) {
-      const candidateIds = new Set(this.getCandidateStyleLayers(layer).map(({ id }) => id));
-      // A logical layer can render through several MapLibre style layers. KML
-      // icon points, for example, use a symbol companion plus a fallback
-      // circle for features without icons. Anchor beneath whichever companion
-      // is currently lowest in the real style order so the inserted layer
-      // cannot split that logical layer in two.
-      const bottommostId = styleLayerIds.find((id) => candidateIds.has(id));
-      if (bottommostId) return bottommostId;
-    }
-
-    if (layerIndex >= 0) {
-      return this.getExternalBeforeStyleLayerId(layers[layerIndex]);
-    }
-
-    return undefined;
-  }
-
-  private getExternalBeforeStyleLayerId(layer: GeoLibreLayer | undefined): string | undefined {
+  protected getExternalBeforeStyleLayerId(layer: GeoLibreLayer | undefined): string | undefined {
     if (!this.map || !layer?.beforeId) return undefined;
     if (this.getCandidateStyleLayers(layer).some(({ id }) => id === layer.beforeId)) {
       return undefined;
@@ -274,7 +289,7 @@ export class MapControllerBase {
       return candidates;
     }
 
-    if (layer.type === "geojson") {
+    if (layer.type === "geojson" || layer.type === "streaming") {
       return [
         { id: fillExtrusionLayerId(layer.id), suffix: "Extrusions" },
         { id: fillLayerId(layer.id), suffix: "Polygons" },

@@ -112,6 +112,7 @@ so and skips the relay; the table notes those cases.
 | OGC API Processes | `demo.pygeoapi.io` is the prefilled demo endpoint, contacted only after Retrieve processes or Run. Users can enter another server; advertised execution/result links may name other hosts. Inputs are sent only by the explicit Run action. | All | Direct (same-origin development proxy during local development) |
 | Basemap picker and Basemaps plugin | CARTO (`basemaps.cartocdn.com`), Esri (`server.arcgisonline.com`, `services.arcgisonline.com`), EOX (`tiles.maps.eox.at`), USGS (`basemap.nationalmap.gov`), NASA GIBS, OpenStreetMap, Protomaps, Mapbox, MapTiler, Stadia, TomTom, HERE, Amazon Location, Tianditu, Google, swisstopo, BKG, Waymarked Trails, OpenRailwayMap. OpenFreeMap is the default basemap (see above). Opening the Basemaps panel loads a thumbnail per visible row, which contacts many of these hosts before the user picks one. Keyed providers receive the key the user or build supplies. | All | Direct |
 | Print Layout overview map | OpenFreeMap styles, tiles, and glyphs (default hosts above), or `tile.openstreetmap.org` when the OpenStreetMap overview basemap is selected. Enabling the overview loads a separate basemap for the print preview and export. | All | Direct |
+| Coordinate system explorer globe | `tile.openstreetmap.org`, when the user selects a system that has an area-of-use box and WebGL is available. The globe draws the box over OpenStreetMap tiles, so the request carries the user's IP address. Without a network or WebGL the box is still listed as text. | All | Direct |
 | Other planetary basemaps | USGS Astrogeology WMS (`planetarymaps.usgs.gov`) for Mercury, Venus, the Galilean moons, Titan, Pluto, and Charon, reprojected to Web Mercator in the app. Only when the user selects one of those bodies. | All | Direct |
 | Regional basemaps (China) | Amap (`webst01.is.autonavi.com`, `wprd01.is.autonavi.com`) and Tencent (`rt0.map.gtimg.com`). Only when the user selects one, or opens a project that selected one. | All | Direct |
 | Place search and reverse geocoding | Nominatim (`nominatim.openstreetmap.org`) by default; Pelias (`api.geocode.earth`), ArcGIS (`geocode.arcgis.com`), Mapbox, Google (`maps.googleapis.com`), and CartoCiudad (`www.cartociudad.es`) when configured. The query text or clicked point is sent. Reverse geocoding asks for consent first. | All | Direct |
@@ -250,7 +251,10 @@ initial requests, redirects, and DNS resolution changes: block link-local and
 cloud-metadata addresses, unspecified addresses, multicast, and the limited
 broadcast address `255.255.255.255`. Subnet-directed broadcasts are not blocked
 by this policy. Loopback and private/LAN services are intentionally supported by
-GeoLibre. An untrusted proxy or one without the required filtering invalidates
+GeoLibre. For native `geolibre-s3` reads against default AWS S3 endpoints (no
+custom endpoint configured), direct connections also block loopback and
+private/LAN addresses, so any proxy in front of those requests must enforce the
+same restriction. An untrusted proxy or one without the required filtering invalidates
 the DNS-rebinding protection for proxied requests. This is an operator
 deployment requirement, not a guarantee enforced by the desktop resolver.
 

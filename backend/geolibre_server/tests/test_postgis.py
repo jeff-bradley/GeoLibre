@@ -991,3 +991,172 @@ def test_write_enforces_layer_capabilities(live_table) -> None:
         )
     assert exc_delete.value.status_code == 403
     assert "deletion" in str(exc_delete.value.detail)
+
+
+def test_postgis_pooled_connection_isolates_tenants_on_same_dsn(monkeypatch) -> None:
+    from geolibre_server.app import postgis as postgis_module
+    from geolibre_server.app.db_common import TenantConnectionPool
+    from geolibre_server.app.tenant import reset_current_tenant, set_current_tenant
+
+    test_pool = TenantConnectionPool(
+        max_per_key=4,
+        max_total=16,
+        idle_ttl_seconds=60.0,
+        is_healthy=postgis_module._pg_conn_healthy,
+        reset_conn=postgis_module._pg_conn_reset,
+    )
+    monkeypatch.setattr(postgis_module, "_POSTGIS_POOL", test_pool)
+    monkeypatch.setenv("GEOLIBRE_POSTGIS_HOSTS", "db.example.com:5432")
+    created: list = []
+
+    class _FakePgConn:
+        def __init__(self) -> None:
+            self.closed = False
+            self.broken = False
+            self.rollbacks = 0
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeConnInfo:
+        @staticmethod
+        def conninfo_to_dict(_dsn: str) -> dict[str, str]:
+            return {"host": "db.example.com", "port": "5432", "dbname": "gis"}
+
+    class _FakePsycopg:
+        OperationalError = RuntimeError
+        conninfo = _FakeConnInfo
+
+        @staticmethod
+        def connect(*_args, **_kwargs):
+            conn = _FakePgConn()
+            created.append(conn)
+            return conn
+
+    monkeypatch.setattr(postgis_module, "psycopg_import_error", lambda: None)
+    monkeypatch.setattr(postgis_module, "_import_psycopg", lambda: _FakePsycopg)
+    dsn = "postgresql://gis:secret@db.example.com:5432/gis"
+
+    try:
+        tok_a = set_current_tenant("tenant-a")
+        try:
+            with postgis_module._pooled_connection(dsn) as ca1:
+                pass
+            with postgis_module._pooled_connection(dsn) as ca2:
+                assert ca2 is ca1
+        finally:
+            reset_current_tenant(tok_a)
+
+        tok_b = set_current_tenant("tenant-b")
+        try:
+            with postgis_module._pooled_connection(dsn) as cb:
+                assert cb is not ca1
+        finally:
+            reset_current_tenant(tok_b)
+
+        assert len(created) == 2
+        assert ca1.rollbacks >= 1
+        assert postgis_module.close_postgis_pool() == 2
+        assert ca1.closed and cb.closed
+    finally:
+        test_pool.close_all()
+
+
+def test_postgis_write_safe_rollback_preserves_original_error_and_scrubs_secrets(
+    monkeypatch, caplog
+) -> None:
+    import logging
+    from contextlib import contextmanager
+
+    from geolibre_server.app import postgis as postgis_module
+
+    class _DeadCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, *_args, **_kwargs):
+            raise RuntimeError("query failed for postgresql://alice:TopSecret123@db.local:5432/gis")
+
+    class _DeadConn:
+        def cursor(self):
+            return _DeadCursor()
+
+        def rollback(self):
+            raise RuntimeError(
+                "rollback failed on dead socket postgresql://alice:TopSecret123@db.local:5432/gis"
+            )
+
+        def commit(self):
+            pass
+
+    @contextmanager
+    def _fake_pooled(_dsn):
+        yield _DeadConn()
+
+    class _FakeSqlPiece(str):
+        def format(self, *args, **kwargs):
+            return _FakeSqlPiece(super().format(*args, **kwargs))
+
+        def join(self, iterable):
+            return _FakeSqlPiece(super().join(iterable))
+
+    class _FakeSql:
+        @staticmethod
+        def SQL(s):
+            return _FakeSqlPiece(s)
+
+        @staticmethod
+        def Identifier(s):
+            return _FakeSqlPiece(s)
+
+        @staticmethod
+        def Literal(v):
+            return _FakeSqlPiece(str(v))
+
+    class _FakePsycopg:
+        sql = _FakeSql
+
+    monkeypatch.setattr(postgis_module, "psycopg_import_error", lambda: None)
+    monkeypatch.setattr(postgis_module, "_import_psycopg", lambda: _FakePsycopg)
+    monkeypatch.setattr(postgis_module, "_pooled_connection", _fake_pooled)
+    monkeypatch.setattr(
+        postgis_module,
+        "_resolve_view_table_info",
+        lambda *_args, **_kwargs: {
+            "primary_key": "id",
+            "geometry_column": "geom",
+            "srid": 4326,
+            "columns": ["id", "name"],
+            "column_types": {"id": "integer", "name": "text"},
+            "pk_is_generated": False,
+            "pk_always_identity": False,
+        },
+    )
+
+    sample_feature = {
+        "type": "Feature",
+        "properties": {"id": 1, "name": "Knoxville"},
+        "geometry": _point(-83.92, 35.96),
+    }
+
+    with caplog.at_level(logging.WARNING, logger=postgis_module.__name__):
+        with pytest.raises(HTTPException) as exc_info:
+            postgis_write(
+                PostgisWriteRequest(
+                    connection="postgresql://alice:TopSecret123@db.local:5432/gis",
+                    table="cities",
+                    geojson=_collection([sample_feature]),
+                )
+            )
+    # Original write error becomes HTTP 400 (not an unhandled rollback RuntimeError),
+    # and the secret is scrubbed from both HTTP detail and rollback warning logs.
+    assert exc_info.value.status_code == 400
+    assert "TopSecret123" not in str(exc_info.value.detail)
+    assert any("rollback failed" in rec.message.lower() for rec in caplog.records)
+    assert all("TopSecret123" not in rec.message for rec in caplog.records)

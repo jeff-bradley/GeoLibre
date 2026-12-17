@@ -12,6 +12,7 @@ import {
   type MapProjection,
 } from "@geolibre/core";
 import type { BuiltInMapControl, MapEngine } from "./map-engine";
+import { notifyMapDisplayCrsChange } from "./active-map-crs";
 import type { MapDiagnosticEvent } from "./map-diagnostic";
 import {
   attachFeatureSelection,
@@ -165,8 +166,9 @@ export function ArcgisCanvas({
     const element = document.createElement("div");
     element.className = "absolute inset-0";
     container.current?.prepend(element);
+    const retiringViews = retiring.current;
     const retire = () => {
-      for (const old of retiring.current.splice(0)) {
+      for (const old of retiringViews.splice(0)) {
         old.engine.destroy();
         old.element.remove();
       }
@@ -470,7 +472,7 @@ export function ArcgisCanvas({
               targetPane?.view !== previousPane?.view ||
               next.mapLayout.syncView !== previous.mapLayout.syncView
             ) {
-              current.applyView(
+              void current.applyView(
                 viewId && !next.mapLayout.syncView
                   ? (targetPane?.view ?? next.mapView)
                   : next.mapView,
@@ -893,7 +895,10 @@ export function ArcgisCanvas({
             if (cancelled) return;
             settled = true;
             if (!viewId) useAppStore.getState().setCameraAltitude(current.readCameraAltitude());
-            if (engineRef) engineRef.current = current;
+            if (engineRef) {
+              engineRef.current = current;
+              notifyMapDisplayCrsChange();
+            }
             setReady(true);
             readyCallback.current?.();
             // A flat map is one click away from a globe; fetch the 3D modules
@@ -989,9 +994,9 @@ export function ArcgisCanvas({
         // view has drawn (or the canvas unmounts).
         // Newer frames above older ones when switches overlap, all below the
         // error banner (z-10).
-        element.style.zIndex = String(Math.min(9, retiring.current.length + 1));
+        element.style.zIndex = String(Math.min(9, retiringViews.length + 1));
         element.style.pointerEvents = "none";
-        retiring.current.push({ element, engine });
+        retiringViews.push({ element, engine });
       } else element.remove();
     };
   }, [apiKey, viewId, engineRef, sceneMode, wkid]);

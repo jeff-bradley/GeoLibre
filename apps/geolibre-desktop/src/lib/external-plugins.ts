@@ -32,7 +32,9 @@ import {
 import { readBodyBytesWithCap } from "./capped-body";
 import { isSafePluginAssetRelativePath } from "./plugin-asset-path";
 import {
+  computeLegacyPluginBundleHash,
   computePluginBundleHash,
+  matchesPluginBundleHash,
   pinPluginBundle,
   removePluginBundlePin,
   verifyPluginBundleIntegrity,
@@ -297,7 +299,7 @@ export async function loadExternalPlugins(
         continue;
       }
 
-      const plugin = await importExternalPlugin(bundle);
+      const plugin = await importExternalPlugin(bundle, manager);
       if (options.signal?.aborted) break;
       manager.register(plugin);
       // Deployment defaults may opt permitted external plugins in; manifest
@@ -349,13 +351,19 @@ export async function loadExternalPlugins(
  * @param bundle - The bundle about to be imported.
  * @throws When the bundle is blocklisted.
  */
+async function findBlocklistedBundle(bundle: ExternalPluginBundle, precomputedV2Hash?: string) {
+  if (!hasPluginBlocklistEntries()) return undefined;
+  const v2Hash = precomputedV2Hash ?? (await computePluginBundleHash(bundle));
+  return (
+    getBlocklistedBundle(bundle.manifest.id, v2Hash) ??
+    getBlocklistedBundle(bundle.manifest.id, await computeLegacyPluginBundleHash(bundle))
+  );
+}
+
 export async function assertBundleNotBlocklisted(bundle: ExternalPluginBundle): Promise<void> {
   // Nothing to compare against: skip hashing (the usual case).
   if (!hasPluginBlocklistEntries()) return;
-  const blocklisted = getBlocklistedBundle(
-    bundle.manifest.id,
-    await computePluginBundleHash(bundle),
-  );
+  const blocklisted = await findBlocklistedBundle(bundle);
   if (blocklisted) {
     throw new PluginPolicyError(
       bundle.archiveName,
@@ -440,7 +448,7 @@ async function loadPluginUrlBundles(
           // A bundle the registry's blocklist names is never executed, whatever
           // the pin says (a whole-plugin block was already refused by policy).
           const bundleHash = await computePluginBundleHash(bundle);
-          const blocklisted = getBlocklistedBundle(bundle.manifest.id, bundleHash);
+          const blocklisted = await findBlocklistedBundle(bundle, bundleHash);
           if (blocklisted) {
             const decision = blocklistedDecision(bundle.manifest.id, blocklisted.reason);
             issues.push({
@@ -622,14 +630,23 @@ async function fetchPluginText(url: string, label: string, signal?: AbortSignal)
  * @param bundle - The unpacked external plugin bundle.
  * @returns A promise resolving to the validated {@link GeoLibrePlugin}.
  */
-async function importExternalPlugin(bundle: ExternalPluginBundle): Promise<GeoLibrePlugin> {
+async function importExternalPlugin(
+  bundle: ExternalPluginBundle,
+  manager?: PluginManager,
+): Promise<GeoLibrePlugin> {
   // Plugin code running in the host context can call any Tauri command; saved
   // credentials must be unreadable first (#2858). Sandboxed worker/iframe
   // plugins execute in isolation with explicit manifest capability enforcement.
   await sealSecureCredentialReads();
   const runtimeMode = resolvePluginRuntimeMode(bundle.manifest);
   if (runtimeMode === "worker" || runtimeMode === "iframe") {
-    return createSandboxedExternalPlugin(bundle, runtimeMode).plugin;
+    return createSandboxedExternalPlugin(bundle, runtimeMode, {
+      onUnexpectedStop(pluginId, activeApp) {
+        if (manager?.isActive(pluginId)) {
+          manager.deactivate(pluginId, activeApp);
+        }
+      },
+    }).plugin;
   }
 
   const moduleUrl = URL.createObjectURL(
@@ -780,7 +797,7 @@ export async function installWebPluginArchive(
   await assertBundleNotBlocklisted(bundle);
   // importExternalPlugin validates the exported plugin, that it matches the
   // manifest id/name/version, and rejects activeByDefault.
-  const plugin = await importExternalPlugin(bundle);
+  const plugin = await importExternalPlugin(bundle, manager);
 
   const existingSource = externallyLoadedPluginSources.get(plugin.id);
   if (existingSource === undefined) {
@@ -816,7 +833,7 @@ export async function installWebPluginArchive(
   if (bundle.styleSource && resolvePluginRuntimeMode(bundle.manifest) === "host") {
     injectExternalPluginStyle(plugin.id, bundle.styleSource);
   }
-  if (wasActive) manager.activate(plugin.id, app);
+  if (wasActive) void manager.activate(plugin.id, app);
 
   return plugin.id;
 }
@@ -1264,12 +1281,15 @@ async function reloadExternalUrlPluginUncoalesced(
     // Hash before importing: code that doesn't match the reviewed bundle the
     // registry announced must never be evaluated.
     bundleHash = await computePluginBundleHash(bundle);
-    if (options.expectedHash !== undefined && bundleHash !== options.expectedHash) {
+    if (
+      options.expectedHash !== undefined &&
+      !(await matchesPluginBundleHash(bundle, options.expectedHash, bundleHash))
+    ) {
       throw new Error(
         `Cannot update plugin: the code downloaded from '${manifestUrl}' does not match the version the registry lists. It may still be publishing; refresh the plugin list and try again in a few minutes.`,
       );
     }
-    const blocklisted = getBlocklistedBundle(bundle.manifest.id, bundleHash);
+    const blocklisted = await findBlocklistedBundle(bundle, bundleHash);
     if (blocklisted) {
       throw new PluginPolicyError(
         manifestUrl,
@@ -1299,7 +1319,7 @@ async function reloadExternalUrlPluginUncoalesced(
     externallyLoadedPluginSources.set(plugin.id, manifestUrl);
     pinPluginBundle(manifestUrl, bundleHash, bundle.manifest.version);
     heldBackBundles.delete(manifestUrl);
-    if (bundle.styleSource) {
+    if (bundle.styleSource && resolvePluginRuntimeMode(bundle.manifest) === "host") {
       injectExternalPluginStyle(plugin.id, bundle.styleSource);
     }
     return plugin;
@@ -1343,9 +1363,9 @@ async function reloadExternalUrlPluginUncoalesced(
   // Explicit user reload: accept this version as the new trusted baseline so the
   // next auto-scan doesn't flag it as changed.
   pinPluginBundle(manifestUrl, bundleHash, bundle.manifest.version);
-  if (bundle.styleSource) {
+  if (bundle.styleSource && resolvePluginRuntimeMode(bundle.manifest) === "host") {
     injectExternalPluginStyle(plugin.id, bundle.styleSource);
   }
-  if (wasActive) manager.activate(plugin.id, app);
+  if (wasActive) void manager.activate(plugin.id, app);
   return plugin;
 }

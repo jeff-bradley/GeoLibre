@@ -113,7 +113,7 @@ method after a bump.
 
 ### `maplibre-gl`
 
-MapLibre is pinned to an exact version (6.21.0, style spec 27.1.0, both also
+MapLibre is pinned to an exact version (6.22.0, style spec 27.2.0, both also
 in the root `overrides`). Dependabot does not move the overrides, so a bump PR
 that leaves them behind nests a second `maplibre-gl` and fails the build with
 `... is not assignable to parameter of type 'IControl'`; move all of them
@@ -147,12 +147,20 @@ together.
   it fails once extrusions can composite and the caveat can be lifted.
 - **Print-capture pole visibility** uses public projection/unprojection in
   production. `tests/print-visible-poles.test.ts` also exercises the installed
-  package's private camera modules (`src/camera/*`: a globe camera view state,
-  `projectCamera`, `getCameraMath`) with a pitched southern camera that sees
+  package's private camera modules (a globe camera view state from
+  `src/store/camera_view_state.ts`, `projectCamera` and `getCameraMath` from
+  `src/camera/*`) with a pitched southern camera that sees
   only the North Pole. Keep this test aligned with the installed engine on
   upgrades. A pole projected inside the viewport can still be occluded;
   capture metadata requires an unprojection round trip and records image pixels
   so layout crops can exclude the pole correctly.
+- **`{quadkey}` tile templates** (`apps/geolibre-desktop/src/lib/xyz-url.ts`)
+  keep the placeholder for each engine to fill in. `tests/xyz-quadkey.test.ts`
+  checks MapLibre's part against the installed package's private
+  `src/tile/tile_id.ts`, which the published package ships: it builds a tile
+  URL with `CanonicalTileID.url`, which MapLibre doesn't export. If a bump moves
+  that file, the test fails at its import. Point the import at the new path, and
+  check that the raster source still builds its tile URLs with that method.
 
 - **`GLOBE_CONTROL_TOGGLE_SELECTOR`** (`packages/map/src/globe-control-toggle.ts`)
   mirrors the class names MapLibre's own `GlobeControl` puts on its toggle button
@@ -218,8 +226,8 @@ together.
 
 ### `mapbox-gl`
 
-Mapbox is pinned to an exact version (3.36.1, checked against Mapbox Standard
-with a valid access token). Keep the npm version, CDN version, and integrity
+Mapbox is pinned to an exact version (3.37.0; the last version checked against
+Mapbox Standard with a valid access token was 3.36.1). Keep the npm version, CDN version, and integrity
 hashes together, and repeat the `e2e/mapbox-*.spec.ts` run with `MAPBOX_TOKEN`
 set before taking the next upgrade.
 
@@ -259,6 +267,17 @@ The cast hides upstream changes from TypeScript. After either deck.gl package is
 bumped, run `tests/arcgis-control-adapters.test.ts` and confirm the overlay still
 exposes `_props` with the initial `DeckProps` object.
 
+### `@deck.gl/core` and `@deck.gl/layers` — small city models drawn in meters
+
+`packages/plugins/src/plugins/deckgl-viz/local-frame.ts` inverts how deck.gl
+places `meter-offsets` positions (`unitsPerMeter` and the second-order
+`unitsPerMeter2` of `getDistanceScales`), and `elevation.ts` gives the layer a
+second id because `SolidPolygonLayer` chooses its preprojection only when it is
+created. After bumping deck.gl, run `tests/city-local-frame.test.ts`: it places
+offsets with `addMetersToLngLat` and imports the unexported
+`@deck.gl/layers/dist/solid-polygon-layer/polygon.js`, so a moved file fails it
+at the import.
+
 ### `@loaders.gl/tiles` (via `@deck.gl/geo-layers`) — tile cache cap
 
 `applyThreeDTilesTilesetMemoryLimit` (`packages/plugins/src/plugins/arcgis-i3s-tiles.ts`)
@@ -270,6 +289,21 @@ down once that cache fills. After bumping deck.gl or loaders.gl, run
 `tests/arcgis-i3s-tiles.test.ts`: its real-`Tileset3D` case fails if the field
 is renamed or no longer starts at 32 MB. If upstream starts honouring the
 option, the helper can go.
+
+### `@loaders.gl/i3s` — token sent unencoded
+
+The I3S loader appends `?token=` and the token as they are to the requests it
+builds (node pages, a legacy layer's root node, textures), while `Tileset3D`
+encodes the token it adds to the rest, so a token with a `+`, `&`, `#` or `%`
+reached the server changed. `i3sResourceFetch`
+(`packages/plugins/src/plugins/arcgis-i3s-tiles.ts`) encodes it where the loader
+appends it, at the URL's end only, since `Tileset3D`'s encoded token can start
+with the raw one. After bumping deck.gl or loaders.gl, run
+`tests/arcgis-i3s-tiles.test.ts`: its scene drift guards have the real loader
+request node pages, a legacy layer's root node and a tile's texture, and fail
+if it puts the token anywhere else on those requests or stops appending it. If
+upstream starts encoding the token, the rewrite has nothing left to change and
+can go.
 
 ### `@deck.gl/geo-layers` — I3S mesh layer replaced
 
@@ -475,6 +509,34 @@ placeholders (`{api-key}`, `{aws-region}`), so a new provider's placeholder is
 skipped instead of being fetched literally. Keep it that way rather than
 enumerating placeholder names.
 
+`isTransparentBasemapOverlay` (`packages/core/src/basemap-overlays.ts`) names the
+catalog's transparent overlays by category (`Labels`, `Traffic`, `Transport`) and
+by provider (`waymarkedtrails`), because the catalog has no opacity flag. A
+raster it misses counts as an opaque cover at full opacity: the MapLibre map
+hides the style's 3D buildings, labels, circles and heatmaps beneath it
+(`computeBasemapOcclusion`, #3874, #781), and the Maptoolkit logo hides over a
+Maptoolkit style that still shows. A full basemap it matches by mistake brings
+#3874 and #781 back under that basemap: the hidden buildings stay in the depth
+buffer and clip later 3D layers, and with terrain on the labels show through the
+raster at high zoom.
+
+`tests/basemap-overlays.test.ts` checks the list against the installed catalog
+in both directions:
+
+- Every raster the catalog marks as an overlay must match. The marks are the
+  `overlay` tag, a Google overlay session, and a description that calls the
+  tiles transparent.
+- Every raster that matches must carry the `overlay` tag or a Google overlay
+  session, or be on the test's `UNMARKED_OVERLAYS`, the overlays checked by
+  hand. A description doesn't count here, because a full basemap's could call
+  something transparent. A new untagged raster in the listed categories fails
+  until someone looks at its tiles, then lists it or changes the check.
+- Every id on `UNMARKED_OVERLAYS` must still be in the catalog, matched and
+  untagged. An untagged overlay moved to another category fails here.
+
+The test can't see an unmarked overlay outside the listed categories, so after
+a bump, look for those by hand.
+
 ### `maplibre-gl-vector` (`packages/plugins/package.json`)
 
 `MAX_VECTOR_BYTES` (`packages/plugins/src/plugins/remote-file-formats.ts`) copies
@@ -502,6 +564,29 @@ KML/KMZ icon layer filters on (`__geolibre_kml_icon_url`); a layer carrying it
 stays with the control, so a rename upstream would adopt KML layers and drop
 their icons. Re-check all three on a bump (the contract test compares
 `KML_ICON_PROPERTY` with the export).
+
+### `maplibre-gl-vector` and `maplibre-gl-raster` — drop-zone hover colors
+
+On hover and drag-over, both packages color the drop zone's label with the
+accent over a 12% tint of that same accent, which misses WCAG AA's 4.5:1 in 8
+of GeoLibre's 10 theme and mode pairs (axe measures 4.36:1 for the default
+blue in light mode; violet in dark mode is about 2.1:1). Two scoped rules in
+`apps/geolibre-desktop/src/index.css` keep the label in the panel's text color
+(`--vc-text`, `--mlr-text`) instead, and the accent border and tint still show
+the state. They select the panel
+(`.vector-control-panel`, `.mlr-control-panel`, which GeoLibre also tags with
+`geolibre-vector-panel` and `geolibre-raster-panel`), the drop zone
+(`.vector-control-dropzone`, `.mlr-drop-zone`) and the `dragover` class each
+package adds to the drop zone during a drag. They also rely on the label taking
+its color from the drop zone itself: the raster label is the drop zone's own
+text, and the vector label a plain `span` that inherits it. At runtime a rename
+fails nothing; the label just goes back to accent on tint.
+`tests/upstream-contracts.test.ts` checks the published scripts for the class
+names and the `dragover` toggle. The nightly "Add Data drop zones on hover and
+drag-over" test in `e2e/a11y-screens.spec.ts` hovers and drags over both drop
+zones and runs axe, which also catches a label colored on a child element. Run
+it after a bump with
+`npm run test:e2e:features -- e2e/a11y-screens.spec.ts -g "drop zones"`.
 
 ### `maplibre-gl-lidar` (`packages/plugins/package.json`) — half checked by the compiler
 
@@ -702,6 +787,26 @@ also jumps the map to the minimum zoom before adding, which covers the common
 case). `tests/upstream-contracts.test.ts` checks the field and its use; on a
 bump, check whether the Zarr control now forwards `minzoom` so the write can go.
 
+### `@carbonplan/zarr-layer` — private coordinate cache, held at 0.12.1
+
+The Zarr Time Slider binding needs the time coordinate values. zarr-layer
+keeps the ones it loaded in a private cache: on the layer as `dimensionValues`
+up to 0.12, filled as the layer loads, and from 0.13 on its private
+`regionRenderer`, filled only for selectors that name a value (#4100).
+`readZarrDimensionValues` in `packages/plugins/src/plugins/components/zarr.ts`
+reads either through a structural cast and, once `regionRenderer` exists with
+nothing cached, reads the coordinates through the store the renderer opened.
+`tests/zarr-time-axis.test.ts` checks the installed package still has one of
+the two fields.
+
+The package is held at 0.12.1 because 0.13 also changed selectors: a bare
+number is now a coordinate value and throws when no coordinate matches, where
+0.12 fell back to reading it as an index. GeoLibre now writes
+`{ selected: n, type: "index" }` (`zarrIndexSelector` in `@geolibre/core`)
+wherever it means an index, but projects saved before that, and numbers typed
+in the Zarr panel's Selector (JSON) box, are still bare. Taking 0.13 means
+resolving those first, or such a layer draws nothing (#4108).
+
 ### `zarr-cesium` (`packages/map/package.json`) — private internals
 
 `packages/map/src/cesium-zarr-imagery.ts` draws Zarr layers on the globe and
@@ -845,6 +950,22 @@ conversion). If upstream raises or lowers the ceiling, the notice fires for the
 wrong rasters; nothing errors. `tests/upstream-contracts.test.ts` checks the
 installed `cog-tiler.js` for the constant. When it fails, update the copy and
 re-check that a raster just over the new ceiling still stays blank zoomed out.
+
+### EPSG axis order (`packages/map/src/epsg-north-first.ts`)
+
+`resolveEpsgProjection` reports `northFirst` (a northing or a latitude first)
+for WMS 1.3.0 bounding boxes and GML URN positions. `geotiff-geokeys-to-proj4`
+carried that as `+axis=ne` until 2026.12.12 dropped it (#4099), so the order now
+comes from a generated list of north-first EPSG codes.
+`scripts/gen-epsg-north-first.mjs` builds it from PROJ's database through the
+pinned `terrio-crs` package. It reads each CRS's WKT, which keeps EPSG's axis
+order, and takes the first axis of the CRS itself (a compound CRS's horizontal
+part), by name: UPS North's northing comes first but points south. PROJJSON is
+not used, because it writes some polar grids east first and has nothing for
+dynamic CRSs. The script prints any code whose WKT has no axes. Regenerate the
+list when you bump `terrio-crs`; `tests/epsg-north-first.test.ts` runs
+`--check`, so a stale list fails there. A `+axis=ne` in the tables still counts,
+if upstream restores it.
 
 ### Datum shifts (`geotiff-geokeys-to-proj4`, `cog-tiler-wasm`, `maplibre-gl-raster`)
 
@@ -1218,6 +1339,45 @@ For a sidecar archive mirror, set `GEOLIBRE_UV_DOWNLOAD_BASE_URL` with the layou
 `<base>/<version>/<archive>`. The former `GEOLIBRE_UV_INSTALL_BASE_URL` setting
 is ignored with a warning because remote installer scripts are no longer used.
 
+### CRS registry (`apps/geolibre-desktop/src/data/crs-registry.json`)
+
+The coordinate system explorer (#3932) will read a generated catalog of the active
+geographic 2D and projected systems of EPSG and ESRI (names, projection
+methods, areas of use, bounding boxes). Nothing in it is written by hand:
+`scripts/gen-crs-registry.mjs` builds it from Terrio's CRS catalog, which Terrio
+itself derives from PROJ's database. The script reads the `crs.json` that the
+`terrio-crs` npm package ships, which is the only source: the package is a root
+`devDependency` pinned to an exact version, so a regeneration is reproducible,
+and the document records that version. `--source <file>` reads another
+`crs.json`.
+
+- **Refresh it** by bumping `terrio-crs` in the root `package.json`, running
+  `npm install`, `node scripts/gen-crs-registry.mjs` and
+  `node scripts/gen-epsg-north-first.mjs`, then committing the
+  JSON. `--check` exits 1 when the committed JSON differs from a fresh build.
+- **What it keeps:** active (not deprecated) geographic 2D and projected
+  systems of EPSG and ESRI. A system the package does not list is not in the
+  explorer (for example ESRI:54099, Spilhaus, is absent from `terrio-crs`
+  0.3.3).
+- **`tests/crs-registry.test.ts`** pins a few well-known systems and the
+  invariants the explorer relies on (unique ids, sane boxes, a method for every
+  projected EPSG system), so a refresh that breaks one fails there.
+- **Keep the attribution** in [Acknowledgements](acknowledgements.md): EPSG data
+  is redistributed under IOGP's terms with that notice.
+  Every build also writes the notices to `licenses/crs-registry/` (the
+  `thirdPartyLicensePlugin` in `vite.config.ts` copies `NOTICE` and
+  `LICENSE-THIRD-PARTY.md` from the installed `terrio-crs`), so the attribution
+  travels with the data.
+- **Keep the data out of the service worker precache, and the code in it.** The JSON
+  (about 690 KB) is the `crs-registry-data` chunk (`manualChunks` in `vite-chunking.ts`),
+  and `vite.config.ts` ignores `**/crs-registry-data-*.js`. The small `crs-registry-<hash>`
+  module holds the code `CrsField` imports statically, so it must stay precached. After
+  changing chunking, build and check that `dist/sw.js` lists the second and not the first.
+- **It is loaded on demand** (`loadCrsRegistry` in `lib/crs-registry.ts`), the
+  first time the explorer opens or a table list needs system names (`useCrsRegistry`),
+  and stays out of the startup bundle. Do not
+  import it statically.
+
 ## Shared dependency ranges
 
 `apps/geolibre-desktop` and `packages/plugins` declare many of the same
@@ -1419,9 +1579,10 @@ not a count of untested code.
 ## Lint warning ratchet
 
 `npm run lint` runs two sequential passes, each with its own warning ratchet
-in the root `package.json`: `lint:syntax` allows 79 ESLint warnings and
-`lint:typed` allows 35 floating-promise warnings. Their combined budget remains
-114; fixing one kind cannot make room for a new warning of the other kind.
+in the root `package.json`: both `lint:syntax` (ESLint) and `lint:typed`
+(floating-promise checks) are held at 0 warnings, so any new warning fails lint.
+The budgets are kept apart; fixing one kind cannot make room for a new
+warning of the other kind.
 The warnings come from `react-hooks/exhaustive-deps`,
 `@typescript-eslint/no-explicit-any`, the type-aware
 `typescript/no-floating-promises` (desktop app, package and worker `src/`
@@ -1436,8 +1597,9 @@ The semantic pass uses pinned Oxlint and `oxlint-tsgolint` versions through
 `scripts/lint-typed.mjs` and `.oxlintrc.json`. It does not load every workspace's
 TypeScript program into ESLint's process. Native compiler/configuration errors
 fail the command. Source roots deliberately exclude vendored Tauri projects;
-the MCP App is outside the existing typed-rule scope. Full type checking still
-runs separately in CI.
+the MCP App is outside the existing typed-rule scope, while CI type-checks it
+with `npx tsc -p apps/geolibre-mcp-app --noEmit` in the lint job and builds it
+with `npm run build:mcp-app` in the Build and test job.
 
 A local comparison on 2026-11-24 used the original ESLint configuration and
 the new complete command sequentially on the same source snapshot (Linux,

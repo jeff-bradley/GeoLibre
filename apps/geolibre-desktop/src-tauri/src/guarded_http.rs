@@ -5,9 +5,6 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use std::env;
-use std::fs;
-use std::path::PathBuf;
 use std::time::Duration;
 
 const REMOTE_TILE_TIMEOUT_SECS: u64 = 8;
@@ -21,17 +18,6 @@ const MAX_FETCH_TIMEOUT_SECS: u64 = 600;
 /// Error surfaced when a fetch would reach a blocked address.
 pub(crate) const SSRF_BLOCKED_MESSAGE: &str =
     "Refusing to fetch a link-local, unspecified, or multicast address";
-
-/// Path to a PEM bundle of extra CA certificate(s) to trust for server
-/// verification, on top of the OS trust store (issue #1220).
-const HTTP_CA_CERT_ENV: &str = "GEOLIBRE_HTTP_CA_CERT";
-/// Path to the client certificate to present for mutual TLS. A `.pem` file
-/// (certificate chain plus an unencrypted PKCS#8 private key) or a PKCS#12
-/// bundle (`.p12`/`.pfx`, optionally passphrase-protected).
-const HTTP_CLIENT_CERT_ENV: &str = "GEOLIBRE_HTTP_CLIENT_CERT";
-/// Passphrase for a PKCS#12 client certificate. Its presence also forces the
-/// PKCS#12 code path for a client cert that lacks a recognised extension.
-const HTTP_CLIENT_CERT_PASSWORD_ENV: &str = "GEOLIBRE_HTTP_CLIENT_CERT_PASSWORD";
 
 /// Whether an IP sits in a range a webview- or plugin-triggered fetch must not
 /// reach. This is the SSRF guard for [`fetch_url_bytes`] and
@@ -75,6 +61,21 @@ pub(crate) fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
                 );
                 return is_disallowed_ip(IpAddr::V4(embedded));
             }
+            // RFC 6052 well-known NAT64 prefix `64:ff9b::/96` embeds an IPv4
+            // address in the final 32 bits; classify that embedded IPv4 too so
+            // `64:ff9b::169.254.169.254` cannot bypass link-local/IMDS checks.
+            if segments[0] == 0x0064
+                && segments[1] == 0xff9b
+                && segments[2..6].iter().all(|&s| s == 0)
+            {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segments[6] >> 8) as u8,
+                    (segments[6] & 0xff) as u8,
+                    (segments[7] >> 8) as u8,
+                    (segments[7] & 0xff) as u8,
+                );
+                return is_disallowed_ip(IpAddr::V4(embedded));
+            }
             // Not handled: 6to4 (2002::/16) and Teredo (2001::/32) also embed an
             // IPv4 address, so e.g. 2002:a9fe:a9fe:: could reach 169.254.169.254.
             // These transition mechanisms are effectively defunct and unrouted on
@@ -90,13 +91,11 @@ pub(crate) fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Reject a parsed URL that is non-HTTP(S) or whose host resolves to an address
-/// [`is_disallowed_ip`] blocks (link-local, cloud metadata, unspecified or
-/// multicast; loopback and LAN hosts stay allowed for local data servers).
-/// Hostname hosts are resolved and rejected if *any* resolved address is
-/// disallowed, so a name that points at a blocked IP cannot slip through.
-pub(crate) fn url_is_fetchable(url: &reqwest::Url) -> Result<(), String> {
-    use std::net::ToSocketAddrs;
+/// Validate the URL scheme and host syntax, immediately rejecting disallowed
+/// IP literals without performing DNS I/O. Returns `Ok(None)` when the host is
+/// an allowed IP literal, or `Ok(Some((host, port)))` when hostname DNS
+/// resolution is still required.
+fn validate_url_host(url: &reqwest::Url) -> Result<Option<(&str, u16)>, String> {
     match url.scheme() {
         "http" | "https" => {}
         other => return Err(format!("Unsupported URL scheme: {other}")),
@@ -109,15 +108,21 @@ pub(crate) fn url_is_fetchable(url: &reqwest::Url) -> Result<(), String> {
         return if is_disallowed_ip(ip) {
             Err(SSRF_BLOCKED_MESSAGE.to_string())
         } else {
-            Ok(())
+            Ok(None)
         };
     }
     let port = url.port_or_known_default().unwrap_or(0);
+    Ok(Some((bare, port)))
+}
+
+/// Validate every resolved address for `bare`, rejecting the host if it
+/// resolves to nothing or if *any* address falls in [`is_disallowed_ip`].
+fn validate_resolved_addrs(
+    bare: &str,
+    addrs: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> Result<(), String> {
     let mut resolved_any = false;
-    for addr in (bare, port)
-        .to_socket_addrs()
-        .map_err(|error| format!("Could not resolve host {bare}: {error}"))?
-    {
+    for addr in addrs {
         resolved_any = true;
         if is_disallowed_ip(addr.ip()) {
             return Err(SSRF_BLOCKED_MESSAGE.to_string());
@@ -130,19 +135,58 @@ pub(crate) fn url_is_fetchable(url: &reqwest::Url) -> Result<(), String> {
     }
 }
 
-/// Parse and SSRF-validate a URL string before a request is issued.
+/// Reject a parsed URL that is non-HTTP(S) or whose host resolves to an address
+/// [`is_disallowed_ip`] blocks (link-local, cloud metadata, unspecified or
+/// multicast; loopback and LAN hosts stay allowed for local data servers).
+/// Hostname hosts are resolved and rejected if *any* resolved address is
+/// disallowed, so a name that points at a blocked IP cannot slip through.
+pub(crate) fn url_is_fetchable(url: &reqwest::Url) -> Result<(), String> {
+    use std::net::ToSocketAddrs;
+    let Some((bare, port)) = validate_url_host(url)? else {
+        return Ok(());
+    };
+    let addrs = (bare, port)
+        .to_socket_addrs()
+        .map_err(|error| format!("Could not resolve host {bare}: {error}"))?;
+    validate_resolved_addrs(bare, addrs)
+}
+
+/// Async counterpart of [`url_is_fetchable`] that resolves hostnames on
+/// Tokio's async resolver instead of blocking an async worker thread.
+async fn url_is_fetchable_async(url: &reqwest::Url) -> Result<(), String> {
+    let Some((bare, port)) = validate_url_host(url)? else {
+        return Ok(());
+    };
+    let addrs = tokio::net::lookup_host((bare, port))
+        .await
+        .map_err(|error| format!("Could not resolve host {bare}: {error}"))?;
+    validate_resolved_addrs(bare, addrs)
+}
+
+/// Parse and SSRF-validate a URL string asynchronously before a request is issued.
+async fn ensure_fetchable_url_async(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|error| format!("Invalid URL: {error}"))?;
+    url_is_fetchable_async(&parsed).await
+}
+
+/// Parse and SSRF-validate a URL string synchronously (used by unit tests).
+#[cfg(test)]
 fn ensure_fetchable_url(url: &str) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url).map_err(|error| format!("Invalid URL: {error}"))?;
     url_is_fetchable(&parsed)
 }
 
-/// A redirect policy that re-applies [`url_is_fetchable`] to every hop, so a
-/// public URL that 3xx-redirects to an internal address is not followed.
+/// A redirect policy that re-applies non-blocking scheme and IP-literal checks
+/// to every hop so a public URL that 3xx-redirects to a non-HTTP(S) scheme or
+/// blocked IP literal is rejected immediately without blocking a Tokio worker
+/// thread on synchronous DNS. Hostname redirect hops are resolved off the async
+/// workers by [`GuardedDnsResolver`], which enforces the same all-addresses
+/// [`is_disallowed_ip`] policy before any socket connects.
 ///
 /// A blocked hop fails the request via `attempt.error` rather than
 /// `attempt.stop`: stopping makes reqwest hand the 30x response back as `Ok`,
 /// which reaches the frontend as a bland "Request failed with status 302" that
-/// [`is_ssrf_guard_error`] cannot recognise — and an unrecognised failure is
+/// [`is_ssrf_guard_error`] cannot recognise, and an unrecognised failure is
 /// retried by the webview's unguarded `fetch`, which would follow the very
 /// redirect this policy refused. Failing with [`SSRF_BLOCKED_MESSAGE`] in the
 /// error's source chain keeps that fallback closed. The hop cap still uses
@@ -153,8 +197,8 @@ fn guarded_redirect_policy() -> reqwest::redirect::Policy {
         if attempt.previous().len() >= MAX_HTTP_REDIRECTS {
             return attempt.stop();
         }
-        match url_is_fetchable(attempt.url()) {
-            Ok(()) => attempt.follow(),
+        match validate_url_host(attempt.url()) {
+            Ok(_) => attempt.follow(),
             Err(_) => attempt.error(SSRF_BLOCKED_MESSAGE),
         }
     })
@@ -217,10 +261,12 @@ impl reqwest::dns::Resolve for GuardedDnsResolver {
             .await
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
             let addrs: Vec<std::net::SocketAddr> = match resolved {
-                Ok(list) => list
-                    .into_iter()
-                    .filter(|addr| !is_disallowed_ip(addr.ip()))
-                    .collect(),
+                Ok(list) => {
+                    if list.iter().any(|addr| is_disallowed_ip(addr.ip())) {
+                        return Err(SSRF_BLOCKED_MESSAGE.into());
+                    }
+                    list
+                }
                 Err(error) => {
                     return Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>);
                 }
@@ -233,206 +279,43 @@ impl reqwest::dns::Resolve for GuardedDnsResolver {
     }
 }
 
-/// A client certificate for mutual TLS, tagged by the backend it needs.
+/// An async `reqwest` client builder with the SSRF guard
+/// ([`GuardedDnsResolver`] + caller-chosen redirect policy), enterprise CAs
+/// (via `rustls-tls-native-roots` and optional `GEOLIBRE_HTTP_CA_CERT`), and
+/// optional mutual-TLS identity (issue #1220).
 ///
-/// The rustls backend (our default) reads a PEM identity directly. PKCS#12
-/// bundles, which is what Windows exports and what carries a passphrase, are
-/// only parseable by the native-tls backend, so those requests switch backends
-/// for that one client (issue #1220).
-enum ClientIdentity {
-    /// PEM identity (certificate chain plus an unencrypted PKCS#8 key), rustls.
-    Pem(reqwest::Identity),
-    /// PKCS#12 identity, native-tls. Not available on Android, which does not
-    /// ship the native-tls backend (openssl-sys has no NDK cross build).
-    #[cfg(not(target_os = "android"))]
-    Pkcs12(reqwest::Identity),
-}
-
-/// Whether a client certificate should be read as PKCS#12 rather than PEM.
-///
-/// A `.p12`/`.pfx` extension or a supplied passphrase selects PKCS#12; anything
-/// else is treated as PEM.
-fn client_cert_is_pkcs12(path: &std::path::Path, has_password: bool) -> bool {
-    if has_password {
-        return true;
-    }
-    matches!(
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("p12") | Some("pfx")
-    )
-}
-
-/// A passphrase without a certificate path is a misconfiguration: the passphrase
-/// alone configures nothing, so it is surfaced as an error rather than silently
-/// dropped (issue #1220).
-fn client_cert_password_without_path(has_cert_path: bool, has_password: bool) -> bool {
-    has_password && !has_cert_path
-}
-
-/// Load extra CA certificate(s) named by [`HTTP_CA_CERT_ENV`], if any. A
-/// set-but-empty value (common from `CA_CERT=${SECRET:-}` env interpolation) is
-/// treated as unset rather than read as the path `""`.
-fn extra_ca_certificates() -> Result<Vec<reqwest::Certificate>, String> {
-    let Some(path) = env::var_os(HTTP_CA_CERT_ENV).filter(|value| !value.is_empty()) else {
-        return Ok(Vec::new());
-    };
-    let path = PathBuf::from(path);
-    let pem = fs::read(&path)
-        .map_err(|error| format!("Could not read CA certificate {}: {error}", path.display()))?;
-    reqwest::Certificate::from_pem_bundle(&pem)
-        .map_err(|error| format!("Could not parse CA certificate {}: {error}", path.display()))
-}
-
-/// Load the mutual-TLS client identity named by [`HTTP_CLIENT_CERT_ENV`], if any.
-fn client_identity() -> Result<Option<ClientIdentity>, String> {
-    // Treat missing or empty as unset: env interpolation in Docker/K8s/.env
-    // tooling (e.g. `PASSWORD=${SECRET:-}`) commonly yields "" rather than
-    // leaving the variable unset, which must not force the PKCS#12 path or trip
-    // the stray-passphrase error below. A non-UTF-8 value is surfaced as an error
-    // rather than dropped, since the PKCS#12 loader takes a `&str` passphrase.
-    let password = match env::var(HTTP_CLIENT_CERT_PASSWORD_ENV) {
-        Ok(value) if value.is_empty() => None,
-        Ok(value) => Some(value),
-        Err(env::VarError::NotPresent) => None,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err(format!(
-                "{HTTP_CLIENT_CERT_PASSWORD_ENV} is not valid UTF-8"
-            ));
-        }
-    };
-    // A set-but-empty cert path is likewise treated as unset, so it does not
-    // bypass the stray-passphrase guard below or fail later on `fs::read("")`.
-    let Some(path) = env::var_os(HTTP_CLIENT_CERT_ENV).filter(|value| !value.is_empty()) else {
-        if client_cert_password_without_path(false, password.is_some()) {
-            return Err(format!(
-                "{HTTP_CLIENT_CERT_PASSWORD_ENV} is set but {HTTP_CLIENT_CERT_ENV} is not; \
-                 set the client certificate path or unset the passphrase"
-            ));
-        }
-        return Ok(None);
-    };
-    let path = PathBuf::from(path);
-    let bytes = fs::read(&path).map_err(|error| {
-        format!(
-            "Could not read client certificate {}: {error}",
-            path.display()
-        )
-    })?;
-    if client_cert_is_pkcs12(&path, password.is_some()) {
-        #[cfg(not(target_os = "android"))]
-        {
-            let identity =
-                reqwest::Identity::from_pkcs12_der(&bytes, password.as_deref().unwrap_or(""))
-                    .map_err(|error| {
-                        format!(
-                            "Could not load PKCS#12 client certificate {}: {error}",
-                            path.display()
-                        )
-                    })?;
-            Ok(Some(ClientIdentity::Pkcs12(identity)))
-        }
-        // Android lacks the native-tls backend that parses PKCS#12, so surface a
-        // clear error rather than silently misreading the bundle as PEM.
-        #[cfg(target_os = "android")]
-        {
-            Err(format!(
-                "PKCS#12 client certificates are not supported on this platform: {}",
-                path.display()
-            ))
-        }
-    } else {
-        let identity = reqwest::Identity::from_pem(&bytes).map_err(|error| {
-            format!(
-                "Could not load PEM client certificate {}: {error}",
-                path.display()
-            )
-        })?;
-        Ok(Some(ClientIdentity::Pem(identity)))
-    }
-}
-
-/// A blocking HTTP client that guards direct connections with
-/// [`GuardedDnsResolver`] and re-validates redirect URLs. A configured system
-/// proxy is a trusted network boundary and must enforce the destination-address
-/// policy when it resolves names. See docs/network-endpoints.md.
-///
-/// The client trusts the OS certificate store (via the `rustls-tls-native-roots`
-/// feature) so enterprise CAs work, and presents a client certificate for
-/// mutual TLS when one is configured (issue #1220).
-///
-/// It is built once and cached: the client carries a connection pool and, when
-/// mutual TLS is configured, certificate material read and parsed from disk,
-/// none of which changes during a run. Callers set their own per-request
-/// deadline with [`reqwest::blocking::RequestBuilder::timeout`]. reqwest's
-/// blocking `Client` is `Arc`-backed, so cloning the cached instance is cheap. A
-/// load error is cached too: the config is static, so re-reading a bad
-/// certificate would fail identically.
-pub(crate) fn guarded_http_client() -> Result<reqwest::blocking::Client, String> {
-    static CLIENT: std::sync::OnceLock<Result<reqwest::blocking::Client, String>> =
-        std::sync::OnceLock::new();
-    CLIENT.get_or_init(build_guarded_http_client).clone()
-}
-
-/// An async `reqwest` client builder with the same SSRF guard, enterprise CAs
-/// and mTLS identity as [`build_guarded_http_client_with_redirects`]. The async
-/// transports (ArcGIS, plugin requests) add their own redirect policy and any
-/// extra settings, then build and cache the client themselves.
+/// A configured system proxy is a trusted network boundary and must enforce the
+/// destination-address policy when it resolves names. See docs/network-endpoints.md.
 pub(crate) fn guarded_async_client_builder(
     redirects: reqwest::redirect::Policy,
 ) -> Result<reqwest::ClientBuilder, String> {
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(REMOTE_TILE_CONNECT_TIMEOUT_SECS))
         .dns_resolver(std::sync::Arc::new(GuardedDnsResolver))
         .user_agent("GeoLibre Desktop")
         .redirect(redirects);
-    for certificate in extra_ca_certificates()? {
-        builder = builder.add_root_certificate(certificate);
-    }
-    Ok(match client_identity()? {
-        #[cfg(not(target_os = "android"))]
-        Some(ClientIdentity::Pkcs12(identity)) => builder.use_native_tls().identity(identity),
-        Some(ClientIdentity::Pem(identity)) => builder.use_rustls_tls().identity(identity),
-        None => builder.use_rustls_tls(),
-    })
+    crate::http_client::apply_tls_config_async(builder)
 }
 
-fn build_guarded_http_client() -> Result<reqwest::blocking::Client, String> {
-    build_guarded_http_client_with_redirects(guarded_redirect_policy())
-}
-
-fn build_guarded_http_client_with_redirects(
-    redirects: reqwest::redirect::Policy,
-) -> Result<reqwest::blocking::Client, String> {
-    // The SSRF guard (GuardedDnsResolver + redirect re-validation) is applied
-    // here, independent of the TLS backend chosen below, for direct connections
-    // on both rustls and native-tls. A configured proxy resolves destinations
-    // itself and must enforce the same address policy at that network boundary.
-    let mut builder = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(REMOTE_TILE_CONNECT_TIMEOUT_SECS))
-        .redirect(redirects)
-        .dns_resolver(std::sync::Arc::new(GuardedDnsResolver))
-        .user_agent("GeoLibre Desktop");
-
-    for certificate in extra_ca_certificates()? {
-        builder = builder.add_root_certificate(certificate);
-    }
-
-    builder = match client_identity()? {
-        // PKCS#12 identities are only understood by native-tls, which also reads
-        // the OS trust store on every platform; switch this one client over.
-        // (Not reachable on Android — client_identity errors out there.)
-        #[cfg(not(target_os = "android"))]
-        Some(ClientIdentity::Pkcs12(identity)) => builder.use_native_tls().identity(identity),
-        Some(ClientIdentity::Pem(identity)) => builder.use_rustls_tls().identity(identity),
-        None => builder.use_rustls_tls(),
-    };
-
-    builder
-        .build()
-        .map_err(|error| format!("Could not create HTTP client: {error}"))
+/// Shared async HTTP client for `fetch_url_bytes`, `fetch_url_response`, and
+/// `resolve_url_redirect`.
+///
+/// Built once and cached: the client carries a connection pool and, when mutual
+/// TLS is configured, certificate material read and parsed from disk, none of
+/// which changes during a run. Callers set their own per-request deadline with
+/// [`reqwest::RequestBuilder::timeout`]. reqwest's async `Client` is `Arc`-backed,
+/// so cloning the cached instance is cheap. A load error is cached too: the
+/// config is static, so re-reading a bad certificate would fail identically.
+fn guarded_async_http_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            guarded_async_client_builder(guarded_redirect_policy())?
+                .build()
+                .map_err(|error| format!("Could not create HTTP client: {error}"))
+        })
+        .clone()
 }
 
 /// Fetches a URL's bytes, bypassing browser CORS.
@@ -448,12 +331,33 @@ pub(crate) async fn fetch_url_bytes(
     url: String,
     timeout_secs: Option<u64>,
     max_bytes: Option<u64>,
-) -> Result<Vec<u8>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        fetch_url_bytes_blocking(url, timeout_secs, max_bytes)
-    })
-    .await
-    .map_err(|error| format!("Tile fetch task failed: {error}"))?
+    no_cache: Option<bool>,
+) -> Result<tauri::ipc::Response, String> {
+    ensure_fetchable_url_async(&url).await?;
+
+    let client = guarded_async_http_client()?;
+    let timeout = resolve_fetch_timeout_secs(timeout_secs);
+
+    let mut request = client.get(&url).timeout(Duration::from_secs(timeout));
+    if no_cache.unwrap_or(false) {
+        request = request
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .header(reqwest::header::PRAGMA, "no-cache");
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| request_error_message(&error))?;
+    let status = response.status();
+    if !status.is_success() {
+        // Keep this wording: `tileErrorStatus` in `src/lib/tile-retry.ts` reads
+        // the status from it to decide whether a tile is retried.
+        return Err(format!("Request failed with status {status}"));
+    }
+
+    let effective_limit = resolve_max_fetch_bytes(max_bytes);
+    let bytes = crate::http_body::read_limited_response_body(response, effective_limit).await?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// A native response that keeps the status and body even when the status is
@@ -478,29 +382,9 @@ pub(crate) async fn fetch_url_response(
     accept: Option<String>,
     discard_error_body: Option<bool>,
 ) -> Result<NativeHttpResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        fetch_url_response_blocking(
-            url,
-            timeout_secs,
-            max_bytes,
-            accept,
-            discard_error_body.unwrap_or(false),
-        )
-    })
-    .await
-    .map_err(|error| format!("Fetch task failed: {error}"))?
-}
+    ensure_fetchable_url_async(&url).await?;
 
-fn fetch_url_response_blocking(
-    url: String,
-    timeout_secs: Option<u64>,
-    max_bytes: Option<u64>,
-    accept: Option<String>,
-    discard_error_body: bool,
-) -> Result<NativeHttpResponse, String> {
-    ensure_fetchable_url(&url)?;
-
-    let client = guarded_http_client()?;
+    let client = guarded_async_http_client()?;
     let timeout = resolve_fetch_timeout_secs(timeout_secs);
 
     let mut request = client.get(&url).timeout(Duration::from_secs(timeout));
@@ -509,6 +393,7 @@ fn fetch_url_response_blocking(
     }
     let response = request
         .send()
+        .await
         .map_err(|error| request_error_message(&error))?;
     let status = response.status().as_u16();
     let final_url = response.url().as_str().to_owned();
@@ -517,12 +402,11 @@ fn fetch_url_response_blocking(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let body = if discard_error_body && !(200..300).contains(&status) {
+    let body = if discard_error_body.unwrap_or(false) && !(200..300).contains(&status) {
         Vec::new()
     } else {
         let effective_limit = resolve_max_fetch_bytes(max_bytes);
-        let content_length = response.content_length();
-        crate::http_body::read_limited_body(response, content_length, effective_limit)?
+        crate::http_body::read_limited_response_body(response, effective_limit).await?
     };
     Ok(NativeHttpResponse {
         status,
@@ -555,47 +439,14 @@ fn resolve_fetch_timeout_secs(timeout_secs: Option<u64>) -> u64 {
         .clamp(REMOTE_TILE_TIMEOUT_SECS, MAX_FETCH_TIMEOUT_SECS)
 }
 
-fn fetch_url_bytes_blocking(
-    url: String,
-    timeout_secs: Option<u64>,
-    max_bytes: Option<u64>,
-) -> Result<Vec<u8>, String> {
-    ensure_fetchable_url(&url)?;
-
-    let client = guarded_http_client()?;
-    let timeout = resolve_fetch_timeout_secs(timeout_secs);
-
-    let response = client
-        .get(&url)
-        .timeout(Duration::from_secs(timeout))
-        .send()
-        .map_err(|error| request_error_message(&error))?;
-    let status = response.status();
-    if !status.is_success() {
-        // Keep this wording: `tileErrorStatus` in `src/lib/tile-retry.ts` reads
-        // the status from it to decide whether a tile is retried.
-        return Err(format!("Request failed with status {status}"));
-    }
-
-    let effective_limit = resolve_max_fetch_bytes(max_bytes);
-    let content_length = response.content_length();
-    crate::http_body::read_limited_body(response, content_length, effective_limit)
-}
-
 #[tauri::command]
 pub(crate) async fn resolve_url_redirect(url: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || resolve_url_redirect_blocking(url))
-        .await
-        .map_err(|error| format!("URL resolve task failed: {error}"))?
-}
+    ensure_fetchable_url_async(&url).await?;
 
-fn resolve_url_redirect_blocking(url: String) -> Result<String, String> {
-    ensure_fetchable_url(&url)?;
-
-    let client = guarded_http_client()?;
+    let client = guarded_async_http_client()?;
     let timeout = Duration::from_secs(URL_RESOLVE_TIMEOUT_SECS);
 
-    if let Ok(head_response) = client.head(&url).timeout(timeout).send() {
+    if let Ok(head_response) = client.head(&url).timeout(timeout).send().await {
         if has_xyz_placeholders(head_response.url().as_str()) {
             return Ok(head_response.url().to_string());
         }
@@ -606,6 +457,7 @@ fn resolve_url_redirect_blocking(url: String) -> Result<String, String> {
         .header("accept", "application/json, text/plain;q=0.9, */*;q=0.8")
         .timeout(timeout)
         .send()
+        .await
         .map_err(|error| request_error_message(&error))?;
     if has_xyz_placeholders(response.url().as_str()) {
         return Ok(response.url().to_string());
@@ -616,16 +468,16 @@ fn resolve_url_redirect_blocking(url: String) -> Result<String, String> {
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let content_length = response.content_length();
     let body_bytes =
-        crate::http_body::read_limited_body(response, content_length, MAX_URL_RESOLVE_BODY_BYTES)
+        crate::http_body::read_limited_response_body(response, MAX_URL_RESOLVE_BODY_BYTES)
+            .await
             .map_err(|error| {
-            if error.contains("exceeds the") {
-                "Redirect response body exceeded the 1 MiB limit".to_string()
-            } else {
-                error
-            }
-        })?;
+                if error.contains("exceeds the") {
+                    "Redirect response body exceeded the 1 MiB limit".to_string()
+                } else {
+                    error
+                }
+            })?;
     let body = decode_redirect_body(&body_bytes, content_type.as_deref());
 
     resolved_url_from_body(&body).ok_or_else(|| "Could not resolve URL".to_string())
@@ -642,17 +494,15 @@ fn decode_redirect_body(bytes: &[u8], content_type: Option<&str>) -> String {
     });
     if bytes.starts_with(&[0xFF, 0xFE]) || charset.as_deref() == Some("utf-16le") {
         let payload = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
-        let units: Vec<u16> = payload
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        let units: Vec<u16> = (0..payload.len() / 2)
+            .map(|i| u16::from_le_bytes([payload[i * 2], payload[i * 2 + 1]]))
             .collect();
         return String::from_utf16_lossy(&units);
     }
     if bytes.starts_with(&[0xFE, 0xFF]) || charset.as_deref() == Some("utf-16be") {
         let payload = bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes);
-        let units: Vec<u16> = payload
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        let units: Vec<u16> = (0..payload.len() / 2)
+            .map(|i| u16::from_be_bytes([payload[i * 2], payload[i * 2 + 1]]))
             .collect();
         return String::from_utf16_lossy(&units);
     }
@@ -714,11 +564,11 @@ fn http_url(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        client_cert_is_pkcs12, client_cert_password_without_path, ensure_fetchable_url,
-        is_disallowed_ip, is_ssrf_guard_error, resolve_fetch_timeout_secs, MAX_FETCH_TIMEOUT_SECS,
-        REMOTE_TILE_TIMEOUT_SECS, SSRF_BLOCKED_MESSAGE,
+        ensure_fetchable_url, is_disallowed_ip, is_ssrf_guard_error, resolve_fetch_timeout_secs,
+        MAX_FETCH_TIMEOUT_SECS, REMOTE_TILE_TIMEOUT_SECS, SSRF_BLOCKED_MESSAGE,
     };
     use std::net::IpAddr;
+    use tauri::ipc::IpcResponse;
 
     #[test]
     fn response_negotiates_content_and_preserves_redirect_url() {
@@ -770,13 +620,13 @@ mod tests {
                 }
             }
         });
-        let response = super::fetch_url_response_blocking(
+        let response = tauri::async_runtime::block_on(super::fetch_url_response(
             format!("http://{address}/start"),
             Some(10),
             Some(1024),
             Some("application/prs.coverage+json".to_owned()),
-            false,
-        )
+            Some(false),
+        ))
         .unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(
@@ -788,24 +638,219 @@ mod tests {
             Some("application/prs.coverage+json")
         );
         assert_eq!(response.body, b"{}");
-        let error_response = super::fetch_url_response_blocking(
+        let error_response = tauri::async_runtime::block_on(super::fetch_url_response(
             format!("http://{address}/error"),
             Some(10),
             Some(16),
             Some("application/prs.coverage+json".to_owned()),
-            true,
-        )
+            Some(true),
+        ))
         .unwrap();
         assert_eq!(error_response.status, 503);
         assert!(error_response.body.is_empty());
-        let limited = super::fetch_url_response_blocking(
+        let limited = tauri::async_runtime::block_on(super::fetch_url_response(
             format!("http://{address}/error"),
             Some(10),
             Some(16),
             Some("application/prs.coverage+json".to_owned()),
-            false,
-        );
+            Some(false),
+        ));
         assert!(limited.err().unwrap().contains("download limit"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn async_fetch_commands_preserve_ssrf_redirect_and_chunked_body_caps() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let expected_requests = 7usize;
+        let server = std::thread::spawn(move || {
+            for _ in 0..expected_requests {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "request did not arrive");
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("accept failed: {error}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut first_line = String::new();
+                assert!(reader.read_line(&mut first_line).unwrap() > 0);
+                let mut headers_lower = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    headers_lower.push(line.to_ascii_lowercase());
+                }
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                match path {
+                    "/no-cache" => {
+                        let has_cc = headers_lower
+                            .iter()
+                            .any(|h| h.starts_with("cache-control:") && h.contains("no-cache"));
+                        let has_pragma = headers_lower
+                            .iter()
+                            .any(|h| h.starts_with("pragma:") && h.contains("no-cache"));
+                        let body: &[u8] = if has_cc && has_pragma {
+                            b"fresh"
+                        } else {
+                            b"stale"
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        socket.write_all(resp.as_bytes()).unwrap();
+                        socket.write_all(body).unwrap();
+                    }
+                    "/to-imds" => {
+                        socket
+                            .write_all(
+                                b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .unwrap();
+                    }
+                    "/ok" => {
+                        socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                            )
+                            .unwrap();
+                    }
+                    "/chunked-oversize" => {
+                        socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\n0123456789abcdef\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n",
+                            )
+                            .unwrap();
+                    }
+                    "/not-found" => {
+                        socket
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .unwrap();
+                    }
+                    "/resolve-xyz" => {
+                        socket
+                            .write_all(
+                                b"HTTP/1.1 302 Found\r\nLocation: /tiles/{z}/{x}/{y}.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .unwrap();
+                    }
+                    "/tiles/%7Bz%7D/%7Bx%7D/%7By%7D.png" | "/tiles/{z}/{x}/{y}.png" => {
+                        socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .unwrap();
+                    }
+                    other => panic!("unexpected path: {other}"),
+                }
+            }
+        });
+
+        tauri::async_runtime::block_on(async {
+            // Direct SSRF URL rejected before hitting the network.
+            let direct_ssrf = super::fetch_url_bytes(
+                "http://169.254.169.254/latest/meta-data".to_string(),
+                Some(10),
+                Some(1024),
+                None,
+            )
+            .await
+            .err()
+            .expect("direct SSRF must fail");
+            assert_eq!(direct_ssrf, SSRF_BLOCKED_MESSAGE);
+
+            // Redirect to link-local IMDS must surface SSRF_BLOCKED_MESSAGE verbatim.
+            let redirect_ssrf = super::fetch_url_bytes(
+                format!("http://{address}/to-imds"),
+                Some(10),
+                Some(1024),
+                None,
+            )
+            .await
+            .err()
+            .expect("redirect to IMDS must fail");
+            assert_eq!(redirect_ssrf, SSRF_BLOCKED_MESSAGE);
+
+            let ok =
+                super::fetch_url_bytes(format!("http://{address}/ok"), Some(10), Some(1024), None)
+                    .await
+                    .unwrap();
+            match ok.body().unwrap() {
+                tauri::ipc::InvokeResponseBody::Raw(bytes) => assert_eq!(bytes, b"hello"),
+                tauri::ipc::InvokeResponseBody::Json(_) => {
+                    panic!("fetch_url_bytes must return raw binary IPC response")
+                }
+            }
+
+            let fresh = super::fetch_url_bytes(
+                format!("http://{address}/no-cache"),
+                Some(10),
+                Some(1024),
+                Some(true),
+            )
+            .await
+            .unwrap();
+            match fresh.body().unwrap() {
+                tauri::ipc::InvokeResponseBody::Raw(bytes) => assert_eq!(bytes, b"fresh"),
+                tauri::ipc::InvokeResponseBody::Json(_) => {
+                    panic!("fetch_url_bytes must return raw binary IPC response")
+                }
+            }
+
+            // Chunked body exceeding max_bytes must fail incrementally.
+            let chunked_err = super::fetch_url_bytes(
+                format!("http://{address}/chunked-oversize"),
+                Some(10),
+                Some(16),
+                None,
+            )
+            .await
+            .err()
+            .expect("chunked oversize must fail");
+            assert!(chunked_err.contains("download limit"));
+
+            let status_err = super::fetch_url_bytes(
+                format!("http://{address}/not-found"),
+                Some(10),
+                Some(1024),
+                None,
+            )
+            .await
+            .err()
+            .expect("404 status must fail");
+            assert!(status_err.contains("Request failed with status 404"));
+
+            let resolved = super::resolve_url_redirect(format!("http://{address}/resolve-xyz"))
+                .await
+                .unwrap();
+            assert!(
+                resolved.starts_with(&format!("http://{address}/tiles/"))
+                    && super::has_xyz_placeholders(&resolved),
+                "unexpected resolved URL: {resolved}"
+            );
+        });
+
         server.join().unwrap();
     }
 
@@ -814,6 +859,7 @@ mod tests {
     // else is treated as PEM.
     #[test]
     fn classifies_client_cert_format() {
+        use crate::http_client::client_cert_is_pkcs12;
         use std::path::Path;
         // Extension selects PKCS#12, case-insensitively.
         assert!(client_cert_is_pkcs12(Path::new("/certs/id.p12"), false));
@@ -831,6 +877,7 @@ mod tests {
     // (it configures nothing on its own) and must be surfaced, not dropped.
     #[test]
     fn flags_passphrase_without_certificate_path() {
+        use crate::http_client::client_cert_password_without_path;
         assert!(client_cert_password_without_path(false, true));
         // A passphrase with a cert path, or no passphrase at all, is fine.
         assert!(!client_cert_password_without_path(true, true));
@@ -971,5 +1018,16 @@ mod tests {
             super::resolved_url_from_body(&decoded).as_deref(),
             Some(url)
         );
+    }
+
+    #[test]
+    fn is_disallowed_ip_blocks_nat64_embedded_disallowed_ipv4() {
+        assert!(super::is_disallowed_ip(
+            "64:ff9b::169.254.169.254".parse().unwrap()
+        ));
+        assert!(super::is_disallowed_ip("64:ff9b::0.0.0.0".parse().unwrap()));
+        assert!(!super::is_disallowed_ip(
+            "64:ff9b::93.184.216.34".parse().unwrap()
+        ));
     }
 }

@@ -14,6 +14,7 @@ import { applyBasemapAppearance, applyBasemapImagery } from "./cesium-basemap";
 import { isSameView } from "./cesium-camera";
 import { installCesiumInteractions } from "./cesium-interactions";
 import { CesiumEngine } from "./cesium-engine";
+import { notifyMapDisplayCrsChange } from "./active-map-crs";
 import { consumePendingIdentifyRestore } from "./map-identify-lifecycle";
 import type { MapDiagnosticEvent } from "./map-diagnostic";
 import type { BuiltInMapControl, MapEngine } from "./map-engine";
@@ -330,7 +331,7 @@ export const CesiumCanvas = memo(function CesiumCanvas({
   // Push a store view into the camera. The engine remembers it as the expected
   // echo and re-applies it if terrain settles at a different height.
   function applyView(view: MapViewState): void {
-    engineInstanceRef.current?.applyView(view);
+    void engineInstanceRef.current?.applyView(view);
   }
 
   /**
@@ -526,6 +527,7 @@ export const CesiumCanvas = memo(function CesiumCanvas({
         // Publish the engine only for the primary globe — see `engineRef`.
         if (isPrimaryRef.current && engineRefProp.current) {
           engineRefProp.current.current = engine;
+          notifyMapDisplayCrsChange();
           onEngineReadyRef.current?.();
         }
 
@@ -664,6 +666,8 @@ export const CesiumCanvas = memo(function CesiumCanvas({
   // Synced: follow the shared global camera. Depend on primitives so an
   // equal-valued mapView object does not re-apply. `ready` re-runs this once the
   // viewer exists (the initial seed above already covers the mount value).
+  const globalLng = globalView.center[0];
+  const globalLat = globalView.center[1];
   useEffect(() => {
     if (!ready || !syncView) return;
     // The view this canvas just published arrives straight back here through the
@@ -672,33 +676,27 @@ export const CesiumCanvas = memo(function CesiumCanvas({
     // Only a camera that genuinely differs is worth applying.
     if (isEchoOfOurOwnCamera(globalView)) return;
     applyView(globalView);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- depend on camera primitives so equal-valued objects do not re-apply
   }, [
     ready,
     syncView,
-    globalView.center[0],
-    globalView.center[1],
+    globalLng,
+    globalLat,
     globalView.zoom,
     globalView.bearing,
     globalView.pitch,
   ]);
 
   // Not synced: follow this pane's own saved camera.
+  const entryLng = entryView?.center[0];
+  const entryLat = entryView?.center[1];
   useEffect(() => {
     if (!ready || syncView || !entryView) return;
     // Same echo guard as the synced effect above.
     if (isEchoOfOurOwnCamera(entryView)) return;
     applyView(entryView);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    ready,
-    syncView,
-    entryView?.center[0],
-    entryView?.center[1],
-    entryView?.zoom,
-    entryView?.bearing,
-    entryView?.pitch,
-  ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- depend on camera primitives so equal-valued objects do not re-apply
+  }, [ready, syncView, entryLng, entryLat, entryView?.zoom, entryView?.bearing, entryView?.pitch]);
 
   return (
     <div

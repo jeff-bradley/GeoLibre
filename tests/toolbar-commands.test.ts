@@ -60,6 +60,7 @@ const ids = (overrides?: Partial<ToolbarCommandContext>) =>
 // Vision Preview commands.
 const FULL_REGISTRY_IDS = [
   "project.new",
+  "project.new-window",
   "project.examples",
   "project.open-file",
   "project.open-url",
@@ -93,6 +94,8 @@ const FULL_REGISTRY_IDS = [
   "add.postgres",
   "add.mssql",
   "add.iceberg",
+  "add.warehouse",
+  "add.streaming",
   "add.stac",
   "add.geoparquet",
   "add.flatgeobuf",

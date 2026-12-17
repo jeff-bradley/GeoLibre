@@ -17,7 +17,6 @@ import { useTranslation } from "react-i18next";
 import {
   editorTrackingFieldNames,
   ensureEditorTrackingFields,
-  getGeoArrowFeature,
   getGeoArrowFeatureProperties,
   hasLayerVectorData,
   isDuckDBQueryLayer,
@@ -26,7 +25,6 @@ import {
   resolveLayerCapabilities,
   type AttributeTableDrafts as AttributeDrafts,
   type AttributeTableDraftTarget,
-  type GeoArrowBatch,
   type GeoLibreLayer,
   useLayer,
 } from "@geolibre/core";
@@ -175,68 +173,9 @@ import {
   DEFAULT_TABLE_HEIGHT,
 } from "./attribute-table/table-sizes";
 import { useTableResize } from "./attribute-table/useTableResize";
+import { createLazyGeoArrowFeatureMap } from "./attribute-table/lazy-geoarrow-feature-map";
 
 const EMPTY_DRAFTS: AttributeDrafts = {};
-
-/**
- * Lazy `ReadonlyMap` over a columnar {@link GeoArrowBatch} that materializes a
- * full GeoJSON `Feature` (including geometry) only for rows actually requested
- * via `.get(featureId)`, avoiding O(N) geometry reconstruction while browsing
- * or editing single rows in large dataset-backed layers.
- */
-function createLazyGeoArrowFeatureMap(
-  batch: GeoArrowBatch,
-  rows: readonly { featureId: string }[],
-): ReadonlyMap<string, Feature> {
-  const indexById = new Map<string, number>();
-  for (let i = 0; i < rows.length; i++) {
-    indexById.set(rows[i].featureId, i);
-  }
-  const cache = new Map<string, Feature>();
-  const getFeature = (featureId: string): Feature | undefined => {
-    const cached = cache.get(featureId);
-    if (cached) return cached;
-    const index = indexById.get(featureId);
-    if (index === undefined) return undefined;
-    const feature = getGeoArrowFeature(batch, index) as Feature | null;
-    if (!feature) return undefined;
-    cache.set(featureId, feature);
-    return feature;
-  };
-  return {
-    get size() {
-      return indexById.size;
-    },
-    has(featureId: string) {
-      return indexById.has(featureId);
-    },
-    get: getFeature,
-    forEach(callbackfn, thisArg) {
-      for (const featureId of indexById.keys()) {
-        const feature = getFeature(featureId);
-        if (feature) callbackfn.call(thisArg, feature, featureId, this);
-      }
-    },
-    *entries(): MapIterator<[string, Feature]> {
-      for (const featureId of indexById.keys()) {
-        const feature = getFeature(featureId);
-        if (feature) yield [featureId, feature];
-      }
-    },
-    keys() {
-      return indexById.keys();
-    },
-    *values(): MapIterator<Feature> {
-      for (const featureId of indexById.keys()) {
-        const feature = getFeature(featureId);
-        if (feature) yield feature;
-      }
-    },
-    [Symbol.iterator]() {
-      return this.entries();
-    },
-  };
-}
 
 /** Reserved inline-image property keys (photo thumbnail + full-resolution) that
  * hold data URLs, so they are hidden from the attribute table's columns. */
@@ -255,6 +194,15 @@ interface AttributeTableProps {
   };
   /** Whether the phone mobile shell is active (propagated from DesktopShell). */
   mobileShell?: boolean;
+}
+
+const EMPTY_DUCKDB_ROWS: ReturnType<typeof getDuckDBLayerRows> = [];
+
+function readDuckDBLayerRows(
+  layer: GeoLibreLayer | undefined,
+  isDuckDBLayer: boolean,
+): ReturnType<typeof getDuckDBLayerRows> {
+  return layer && isDuckDBLayer ? getDuckDBLayerRows(layer.id) : EMPTY_DUCKDB_ROWS;
 }
 
 export function AttributeTable({
@@ -409,7 +357,7 @@ export function AttributeTable({
   );
   const features = useMemo(() => layer?.geojson?.features ?? [], [layer?.geojson]);
   const isDuckDBLayer = isDuckDBQueryLayer(layer);
-  const duckdbRows = layer && isDuckDBLayer ? getDuckDBLayerRows(layer.id) : [];
+  const duckdbRows = readDuckDBLayerRows(layer, isDuckDBLayer);
   // Memoized so the analysis adapters below (and everything else keyed on these
   // rows) only rebuild when the layer's features actually change, not on every
   // render caused by scrolling, filtering or selection. For out-of-store

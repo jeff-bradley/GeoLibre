@@ -14,8 +14,11 @@ import {
   UpdateAssembler,
   Y,
   decodeBase64,
+  deepEqual,
   encodeBase64,
   splitUpdate,
+  splitUpdateBytes,
+  type BinaryUpdateFrame,
   type ProjectRecord,
   type UpdateFrame,
 } from "./crdt";
@@ -50,6 +53,57 @@ export const PROTECTED_FIELDS: readonly string[] = ["comments"];
 /** Origin label on updates the relay itself produces (reverts, comments). */
 export const RELAY_DOC_ORIGIN = "relay";
 
+/** Compact `Y.Snapshot` checkpoint captured alongside a compacted base state. */
+export interface DocCheckpoint {
+  /** Compact `Y.encodeSnapshot(Y.snapshot(doc))` bytes. */
+  snapshot: Uint8Array;
+  /** Epoch ms when the checkpoint was created. */
+  createdAt: number;
+  /** Session revision at checkpoint time, when provided. */
+  rev?: number;
+  /** Encoded base-state byte size at checkpoint time. */
+  baseBytes: number;
+  /** Total persisted compaction count for this document. */
+  compactionCount?: number;
+}
+
+/** JSON-serializable snapshot returned by host-authenticated snapshot endpoints. */
+export interface RelayDocSnapshot {
+  encoding: "yjs-update-v1";
+  /** Full compacted Yjs state update (`Y.encodeStateAsUpdate(doc)`), base64. */
+  update: string;
+  /** Yjs state vector (`Y.encodeStateVector(doc)`), base64. */
+  stateVector: string;
+  /** Compact `Y.Snapshot` marker (`Y.encodeSnapshot(Y.snapshot(doc))`), base64. */
+  ySnapshot: string;
+  /** Encoded byte length of `update`. */
+  byteLength: number;
+  /** Encoded byte length of `ySnapshot`. */
+  ySnapshotBytes: number;
+  /** Plain JSON project view, or `null` when the document is empty. */
+  project: ProjectRecord | null;
+  /** Revision associated with this snapshot. */
+  rev: number;
+  /** Epoch ms when the snapshot was produced. */
+  createdAt: number;
+}
+
+/** Lightweight document telemetry (safe to return without loading full JSON). */
+export interface RelayDocStats {
+  baseBytes: number;
+  logBytes: number;
+  logEntries: number;
+  totalBytes: number;
+  compactionCount: number;
+  hasDocument: boolean;
+  checkpoint: {
+    createdAt: number;
+    rev?: number;
+    baseBytes: number;
+    ySnapshotBytes: number;
+  } | null;
+}
+
 /**
  * Synchronous persistence for one session's document. Both relays' SQLite APIs
  * are synchronous, which keeps an accepted update and its log entry in step.
@@ -59,8 +113,15 @@ export interface DocStorage {
   load(): { base: Uint8Array | null; log: Uint8Array[] };
   /** Append one accepted update to the log. */
   append(update: Uint8Array): void;
-  /** Store `base` as the new base state and empty the log. */
-  replace(base: Uint8Array): void;
+  /**
+   * Store `base` as the new base state, empty the log, and (when provided)
+   * persist `checkpoint` atomically in the same storage transaction.
+   */
+  replace(base: Uint8Array, checkpoint?: DocCheckpoint): void;
+  /** Optional: load the most recent compact `Y.Snapshot` checkpoint. */
+  loadCheckpoint?(): DocCheckpoint | null;
+  /** Optional: persist the latest compact `Y.Snapshot` checkpoint. */
+  saveCheckpoint?(checkpoint: DocCheckpoint): void;
 }
 
 /** Split bytes into pieces of at most `size` for row-sized storage. */
@@ -117,6 +178,8 @@ export interface RelayDocOptions {
   onMigrated?: () => void;
   /** Called for every update that changed the document, after it is stored. */
   onUpdate?: (update: Uint8Array, origin: string) => void;
+  /** Optional accessor for the current session revision when automatic compaction writes a checkpoint. */
+  getRev?: () => number;
 }
 
 interface ClientOrigin {
@@ -164,20 +227,27 @@ export class RelayDoc {
   private readonly storage: DocStorage;
   private readonly maxDocBytes: number;
   private readonly onUpdate?: (update: Uint8Array, origin: string) => void;
+  private readonly getRev?: () => number;
   private readonly assembler: UpdateAssembler;
   private baseBytes = 0;
   private logBytes = 0;
   private logEntries = 0;
+  private compactionCount = 0;
+  private checkpoint: DocCheckpoint | null = null;
+  private bufferedUpdates: { update: Uint8Array; origin: string }[] | null = null;
 
   constructor(options: RelayDocOptions) {
     this.storage = options.storage;
     this.maxDocBytes = options.maxDocBytes ?? MAX_DOC_BYTES;
     this.onUpdate = options.onUpdate;
+    this.getRev = options.getRev;
     this.assembler = new UpdateAssembler(this.maxDocBytes);
     const doc = new Y.Doc();
     this.project = new ProjectDoc(doc);
 
     const { base, log } = this.storage.load();
+    this.checkpoint = this.storage.loadCheckpoint?.() ?? null;
+    this.compactionCount = this.checkpoint?.compactionCount ?? (this.checkpoint ? 1 : 0);
     // A corrupt row must not lock every joiner out of the session: skip what
     // cannot be read and keep the rest (the next compaction rewrites it).
     if (base) {
@@ -207,11 +277,20 @@ export class RelayDoc {
     }
 
     doc.on("update", (update: Uint8Array, origin: unknown) => {
-      this.storage.append(update);
-      this.logBytes += update.length;
-      this.logEntries += 1;
-      this.onUpdate?.(update, originLabel(origin));
+      const label = originLabel(origin);
+      if (this.bufferedUpdates) {
+        this.bufferedUpdates.push({ update, origin: label });
+        return;
+      }
+      this.commitUpdate(update, label);
     });
+  }
+
+  private commitUpdate(update: Uint8Array, origin: string): void {
+    this.storage.append(update);
+    this.logBytes += update.length;
+    this.logEntries += 1;
+    this.onUpdate?.(update, origin);
   }
 
   /** Approximate persisted size: the base plus the log since. */
@@ -219,9 +298,37 @@ export class RelayDoc {
     return this.baseBytes + this.logBytes;
   }
 
+  /** The server state vector, raw bytes, for a binary `doc-synced` reply. */
+  stateVectorBytes(): Uint8Array {
+    return Y.encodeStateVector(this.project.doc);
+  }
+
   /** The server state vector, base64, for a `doc-synced` reply. */
   stateVector(): string {
-    return encodeBase64(Y.encodeStateVector(this.project.doc));
+    return encodeBase64(this.stateVectorBytes());
+  }
+
+  /**
+   * The updates a client with state vector `vector` (raw bytes or base64)
+   * lacks, split into raw byte chunks for binary framing. An empty or missing
+   * vector means "everything". Returns null when the vector is malformed.
+   */
+  binaryFramesFor(vector: unknown, makeId: () => string): BinaryUpdateFrame[] | null {
+    let decoded: Uint8Array | undefined;
+    if (vector instanceof Uint8Array) {
+      if (vector.byteLength > 0) decoded = vector;
+    } else if (vector !== undefined && vector !== null && vector !== "") {
+      const bytes = decodeBase64(vector);
+      if (!bytes) return null;
+      decoded = bytes;
+    }
+    let update: Uint8Array;
+    try {
+      update = Y.encodeStateAsUpdate(this.project.doc, decoded);
+    } catch {
+      return null;
+    }
+    return splitUpdateBytes(update, makeId);
   }
 
   /**
@@ -312,52 +419,81 @@ export class RelayDoc {
     const seeding = context.isHost && this.project.isEmpty();
     const protectedBefore = seeding
       ? []
-      : PROTECTED_FIELDS.map((key) => [key, this.project.fields.get(key)] as const);
-    let unreadable = false;
+      : PROTECTED_FIELDS.map((key) => {
+          const raw = this.project.fields.get(key);
+          const snapshot = raw instanceof Y.AbstractType ? raw.toJSON() : raw;
+          return [key, raw, snapshot] as const;
+        });
+    const buffered: { update: Uint8Array; origin: string }[] = [];
+    this.bufferedUpdates = buffered;
+    let result: DocReceiveResult;
+    let hadRelayAdjustment = false;
     try {
-      Y.applyUpdate(doc, update, origin);
-    } catch {
-      // Yjs may have integrated part of the update before decoding failed;
-      // the lock check below still reverts whatever reached a locked layer.
-      unreadable = true;
-    } finally {
-      if (guard) doc.off("afterTransaction", watch);
-    }
-    // Structs whose dependencies never arrived are held by Yjs outside the
-    // document (and outside `byteSize`). A client syncs against our state, so
-    // this only happens to a broken or hostile sender: drop them and resync.
-    const store = doc.store as { pendingStructs: unknown; pendingDs: unknown };
-    if (store.pendingStructs !== null || store.pendingDs !== null) {
-      store.pendingStructs = null;
-      store.pendingDs = null;
-      unreadable = true;
-    }
-    let result: DocReceiveResult = unreadable
-      ? { status: "error", code: "resync", message: "Update could not be read; resyncing." }
-      : { status: "applied" };
-    if (undo) {
-      const locked = context.lockedLayerIds.find((id) => touched.has(id));
-      if (locked) {
-        undo.undo();
-        const layer = this.project.layers.get(locked);
-        const name = layer instanceof Y.Map ? layer.get("name") : undefined;
-        result = { status: "reverted", layerName: typeof name === "string" ? name : locked };
+      let unreadable = false;
+      try {
+        Y.applyUpdate(doc, update, origin);
+      } catch {
+        // Yjs may have integrated part of the update before decoding failed;
+        // the lock check below still reverts whatever reached a locked layer.
+        unreadable = true;
+      } finally {
+        if (guard) doc.off("afterTransaction", watch);
       }
-      // clear() releases the deleted content the manager kept for undo, so
-      // it can be garbage collected; destroy() alone only detaches it.
-      undo.clear();
-      undo.destroy();
-    }
-    const tampered = protectedBefore.filter(
-      ([key, value]) => this.project.fields.get(key) !== value,
-    );
-    if (tampered.length) {
-      doc.transact(() => {
-        for (const [key, value] of tampered) {
-          if (value === undefined) this.project.fields.delete(key);
-          else this.project.fields.set(key, value);
+      // Structs whose dependencies never arrived are held by Yjs outside the
+      // document (and outside `byteSize`). A client syncs against our state, so
+      // this only happens to a broken or hostile sender: drop them and resync.
+      const store = doc.store as { pendingStructs: unknown; pendingDs: unknown };
+      if (store.pendingStructs !== null || store.pendingDs !== null) {
+        store.pendingStructs = null;
+        store.pendingDs = null;
+        unreadable = true;
+      }
+      result = unreadable
+        ? { status: "error", code: "resync", message: "Update could not be read; resyncing." }
+        : { status: "applied" };
+      if (undo) {
+        try {
+          const locked = context.lockedLayerIds.find((id) => touched.has(id));
+          if (locked) {
+            undo.undo();
+            hadRelayAdjustment = true;
+            const layer = this.project.layers.get(locked);
+            const name = layer instanceof Y.Map ? layer.get("name") : undefined;
+            result = { status: "reverted", layerName: typeof name === "string" ? name : locked };
+          }
+        } finally {
+          // clear() releases the deleted content the manager kept for undo, so
+          // it can be garbage collected; destroy() alone only detaches it.
+          undo.clear();
+          undo.destroy();
         }
-      }, RELAY_DOC_ORIGIN);
+      }
+      const tampered = protectedBefore.filter(([key, rawBefore, snapBefore]) => {
+        const current = this.project.fields.get(key);
+        if (current === rawBefore) {
+          return current instanceof Y.AbstractType && !deepEqual(current.toJSON(), snapBefore);
+        }
+        return true;
+      });
+      if (tampered.length) {
+        hadRelayAdjustment = true;
+        doc.transact(() => {
+          for (const [key, _rawBefore, snapBefore] of tampered) {
+            if (snapBefore === undefined) this.project.fields.delete(key);
+            else this.project.fields.set(key, snapBefore);
+          }
+        }, RELAY_DOC_ORIGIN);
+      }
+    } finally {
+      this.bufferedUpdates = null;
+    }
+    if (buffered.length > 0) {
+      const merged =
+        buffered.length === 1
+          ? buffered[0].update
+          : Y.mergeUpdates(buffered.map((entry) => entry.update));
+      const emitOrigin = hadRelayAdjustment ? RELAY_DOC_ORIGIN : buffered[0].origin;
+      this.commitUpdate(merged, emitOrigin);
     }
     this.maybeCompact();
     return result;
@@ -391,13 +527,101 @@ export class RelayDoc {
     return this.project.read();
   }
 
-  /** Fold the log into a new base state now. */
-  compact(): void {
+  /** Capture and persist a compact `Y.Snapshot` checkpoint of the current document. */
+  createCheckpoint(rev?: number, now = Date.now()): DocCheckpoint {
+    const checkpoint: DocCheckpoint = {
+      snapshot: Y.encodeSnapshot(Y.snapshot(this.project.doc)),
+      createdAt: now,
+      ...(rev !== undefined ? { rev } : {}),
+      baseBytes: this.baseBytes,
+      compactionCount: this.compactionCount,
+    };
+    this.storage.saveCheckpoint?.(checkpoint);
+    this.checkpoint = checkpoint;
+    return checkpoint;
+  }
+
+  /** Return the most recent persisted or in-memory checkpoint, if any. */
+  getCheckpoint(): DocCheckpoint | null {
+    return this.checkpoint;
+  }
+
+  /** Return the compact binary Yjs state update (`Y.encodeStateAsUpdate`). */
+  encodeBinarySnapshot(): Uint8Array {
+    return Y.encodeStateAsUpdate(this.project.doc);
+  }
+
+  /**
+   * Encode a full host snapshot combining the Yjs state update, state vector,
+   * compact `Y.Snapshot` marker, and materialized JSON project.
+   */
+  encodeSnapshot(
+    options: { rev?: number; now?: number; compact?: boolean } = {},
+  ): RelayDocSnapshot {
+    const now = options.now ?? Date.now();
+    const rev = options.rev ?? 0;
+    if (options.compact && this.logEntries > 0) {
+      this.compact(rev, now);
+    }
+    const update = Y.encodeStateAsUpdate(this.project.doc);
+    const stateVector = Y.encodeStateVector(this.project.doc);
+    const ySnapshot = Y.encodeSnapshot(Y.snapshot(this.project.doc));
+    const hasDoc = !this.project.isEmpty();
+    return {
+      encoding: "yjs-update-v1",
+      update: encodeBase64(update),
+      stateVector: encodeBase64(stateVector),
+      ySnapshot: encodeBase64(ySnapshot),
+      byteLength: update.length,
+      ySnapshotBytes: ySnapshot.length,
+      project: hasDoc ? this.materialize() : null,
+      rev,
+      createdAt: now,
+    };
+  }
+
+  /** Lightweight telemetry for `GET /sessions/:id/stats`. */
+  getDocStats(): RelayDocStats {
+    return {
+      baseBytes: this.baseBytes,
+      logBytes: this.logBytes,
+      logEntries: this.logEntries,
+      totalBytes: this.byteSize,
+      compactionCount: this.compactionCount,
+      hasDocument: this.byteSize > 0 || !this.project.isEmpty(),
+      checkpoint: this.checkpoint
+        ? {
+            createdAt: this.checkpoint.createdAt,
+            ...(this.checkpoint.rev !== undefined ? { rev: this.checkpoint.rev } : {}),
+            baseBytes: this.checkpoint.baseBytes,
+            ySnapshotBytes: this.checkpoint.snapshot.length,
+          }
+        : null,
+    };
+  }
+
+  /** Fold the log into a new base state now and record a compact `Y.Snapshot` checkpoint. */
+  compact(rev?: number, now = Date.now()): DocCheckpoint {
     const state = Y.encodeStateAsUpdate(this.project.doc);
-    this.storage.replace(state);
+    const nextCompactionCount = this.compactionCount + 1;
+    const resolvedRev = rev ?? this.getRev?.();
+    const checkpoint: DocCheckpoint = {
+      snapshot: Y.encodeSnapshot(Y.snapshot(this.project.doc)),
+      createdAt: now,
+      ...(resolvedRev !== undefined ? { rev: resolvedRev } : {}),
+      baseBytes: state.length,
+      compactionCount: nextCompactionCount,
+    };
+    this.storage.replace(state, checkpoint);
+    if (this.storage.replace.length < 2) {
+      this.storage.saveCheckpoint?.(checkpoint);
+    }
     this.baseBytes = state.length;
     this.logBytes = 0;
     this.logEntries = 0;
+    this.compactionCount = nextCompactionCount;
+    this.checkpoint = checkpoint;
+    return checkpoint;
   }
 
   private maybeCompact(): void {

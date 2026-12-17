@@ -10,6 +10,8 @@ export {
 } from "./geo-editor-settings";
 export * from "./types";
 export * from "./tile-address";
+export * from "./wms-tile-response";
+export * from "./wmts-capabilities";
 export * from "./diagram";
 export * from "./marker-shape";
 export * from "./hyperlink";
@@ -24,6 +26,7 @@ export {
   type SunPosition,
 } from "./solar-position";
 export * from "./regional-basemaps";
+export * from "./basemap-overlays";
 export * from "./cesium-imagery";
 export * from "./arcgis-projection";
 export * from "./map-crs";
@@ -53,6 +56,8 @@ export * from "./quick-filters";
 export * from "./layer-filters";
 export * from "./level-filter";
 export * from "./zip-directory";
+export * from "./sql-lexer";
+export * from "./private-host";
 export * from "./imdf-detect";
 export * from "./capabilities";
 export * from "./deployment-capabilities";
@@ -74,6 +79,7 @@ export * from "./layer-style-file";
 export * from "./layers-file";
 export * from "./layer-groups";
 export * from "./pixel-format";
+export * from "./processing-output-status";
 export * from "./s3";
 export * from "./print-layout-config";
 export { createSampleStoryMap } from "./storymap-sample";
@@ -169,6 +175,7 @@ export {
   GEOCODING_PROVIDERS,
   getGeocoderConfig,
   resolveGeocoderConfig,
+  usesBuiltInGeocoderEndpoints,
   getGeocodingProvider,
   normalizeGeocodingProviderId,
   shouldThrottle,
@@ -176,6 +183,13 @@ export {
   geocoderMinIntervalMs,
   geocoderNeedsApiKey,
   nextDelayMs,
+  parseRetryAfterMs,
+  withGeocodeRetry,
+  type GeocodeRetry,
+  type GeocodeRetryOptions,
+  runGeocodeBatch,
+  type GeocodeBatchOptions,
+  type GeocodeBatchStop,
   buildForwardGeocodeUrl,
   buildReverseGeocodeUrl,
   geocodeMatchToFeature,
@@ -264,6 +278,8 @@ export {
 export {
   GOOGLE_MAPS_API_KEY_HEADER,
   googleMapsApiKeyHeaderValue,
+  isArcgisI3sSceneLayerUrl,
+  isArcgisViewUnsupportedTilesetUrl,
   isGooglePhotorealisticTilesetUrl,
   nonEmptyRecord,
   persistedThreeDTilesRequestHeaders,
@@ -300,7 +316,10 @@ export {
   redactCredentials,
   redactProjectCredentials,
   redactUrlCredentials,
+  urlHasCredentials,
+  urlTokenParam,
   setRegistryPublishableSettings,
+  withoutUrlTokenParams,
   type CredentialRedactionResult,
 } from "./credentials";
 export { excludeHiddenFieldsFromGeojson, excludeHiddenFieldsFromProject } from "./visibility";
@@ -340,3 +359,8 @@ export * from "./vector-diff";
 export * from "./reactive-dataflow";
 export * from "./warehouse-pushdown";
 export * from "./streaming-layer";
+export * from "./bivariate-cartography";
+export * from "./print-layout-tokens";
+export * from "./embedding-analytics";
+export * from "./change-detection";
+export * from "./zarr-selector";

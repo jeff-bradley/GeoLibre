@@ -12,7 +12,7 @@ import {
 import { openPlanetaryComputerPanel } from "@geolibre/plugins/maplibre-planetary-computer";
 import { Button, cn } from "@geolibre/ui";
 import { Map, Moon, Sun } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useConsentGatedActions } from "../../hooks/useConsentGatedActions";
 import type { CollaborationApi } from "../../hooks/useCollaboration";
@@ -40,6 +40,12 @@ import { isMobile } from "../../lib/is-mobile";
 import { resolveShareHost } from "../../lib/share-geolibre";
 import { isTauri } from "../../lib/tauri-io";
 import { MENU_MANAGED_PLUGIN_IDS, isMenuVisible, isPluginVisible } from "../../lib/ui-profile";
+import { AddDataHubDialog } from "./AddDataHubDialog";
+import {
+  OPEN_COMMAND_PALETTE_EVENT,
+  OPEN_PROJECT_GALLERY_EVENT,
+  TOGGLE_MEASURE_EVENT,
+} from "./add-data/open-add-data";
 import { SettingsDialog } from "./SettingsDialog";
 import type { MobileNavTabId } from "./mobile/MobileBottomNav";
 import { MobileToolbarChrome } from "./mobile/MobileToolbarChrome";
@@ -53,6 +59,12 @@ import { PluginsMenu } from "./toolbar/PluginsMenu";
 import { PluginToolbarMenus } from "./toolbar/PluginToolbarMenus";
 import { WorkspaceModeSwitcher } from "./toolbar/WorkspaceModeSwitcher";
 import { ProcessingMenu } from "./toolbar/ProcessingMenu";
+import {
+  canOpenLocalProjectInNewWindow,
+  canOpenNewProjectWindow,
+  openNewProjectWindow,
+  openProjectInNewWindow,
+} from "../../lib/project-window";
 import { ProjectMenu } from "./toolbar/ProjectMenu";
 import { ProjectNameField } from "./toolbar/ProjectNameField";
 import { ToolbarDialogsHost } from "./toolbar/ToolbarDialogsHost";
@@ -293,30 +305,62 @@ export function TopToolbar({
     renderLabel: renderToolbarLabel,
   };
 
+  useEffect(() => {
+    if (viewer) return;
+    const onOpenPalette = () => dialogs.setCommandPaletteOpen(true);
+    const onOpenGallery = () => dialogs.openGalleryScope();
+    const onToggleMeasure = () => {
+      if (capabilities.measureTool || panels.measure.visible) {
+        panels.measure.toggle();
+      }
+    };
+    window.addEventListener(OPEN_COMMAND_PALETTE_EVENT, onOpenPalette);
+    window.addEventListener(OPEN_PROJECT_GALLERY_EVENT, onOpenGallery);
+    window.addEventListener(TOGGLE_MEASURE_EVENT, onToggleMeasure);
+    return () => {
+      window.removeEventListener(OPEN_COMMAND_PALETTE_EVENT, onOpenPalette);
+      window.removeEventListener(OPEN_PROJECT_GALLERY_EVENT, onOpenGallery);
+      window.removeEventListener(TOGGLE_MEASURE_EVENT, onToggleMeasure);
+    };
+  }, [viewer, dialogs, capabilities.measureTool, panels.measure]);
+
   const sharedDialogs = (
-    <ToolbarDialogsHost
-      viewer={viewer}
-      appApi={appApi}
-      mapControllerRef={mapControllerRef}
-      mapReadyGeneration={mapReadyGeneration}
-      projectName={projectName}
-      projectGeneration={projectGeneration}
-      dialogs={dialogs}
-      addData={addData}
-      projectFiles={projectFiles}
-      consent={consent}
-      osmPbf={osmPbf}
-      tilePackage={tilePackage}
-      loadEditorFeaturesOpen={loadEditorFeaturesOpen}
-      loadEditorFeaturesLayerId={loadEditorFeaturesLayerId}
-      setLoadEditorFeaturesOpen={setLoadEditorFeaturesOpen}
-      perFeatureExportOpen={perFeatureExportOpen}
-      perFeatureExportLayerId={perFeatureExportLayerId}
-      setPerFeatureExportOpen={setPerFeatureExportOpen}
-      allowedCommands={allowedCommands}
-      paletteCommands={paletteCommands}
-      onProjectCreated={handleNewProjectCreated}
-    />
+    <>
+      <ToolbarDialogsHost
+        viewer={viewer}
+        appApi={appApi}
+        mapControllerRef={mapControllerRef}
+        mapReadyGeneration={mapReadyGeneration}
+        projectName={projectName}
+        projectGeneration={projectGeneration}
+        dialogs={dialogs}
+        addData={addData}
+        projectFiles={projectFiles}
+        consent={consent}
+        osmPbf={osmPbf}
+        tilePackage={tilePackage}
+        loadEditorFeaturesOpen={loadEditorFeaturesOpen}
+        loadEditorFeaturesLayerId={loadEditorFeaturesLayerId}
+        setLoadEditorFeaturesOpen={setLoadEditorFeaturesOpen}
+        perFeatureExportOpen={perFeatureExportOpen}
+        perFeatureExportLayerId={perFeatureExportLayerId}
+        setPerFeatureExportOpen={setPerFeatureExportOpen}
+        allowedCommands={allowedCommands}
+        paletteCommands={paletteCommands}
+        onProjectCreated={handleNewProjectCreated}
+      />
+      <AddDataHubDialog
+        disabled={viewer || !addDataReady || !deploymentCapabilities.has("data:add")}
+        addLayer={addLayer}
+        onSelectAddDataKind={openAddDataKind}
+        onAddGltfModel={() => {
+          addData.setAddDataDeckVizKind("scenegraph");
+          openAddDataKind("deckgl-viz");
+        }}
+        onOpenOsmPbfDialog={() => osmPbf.setDialogOpen(true)}
+        onOpenTilePackageDialog={() => tilePackage.setDialogOpen(true)}
+      />
+    </>
   );
 
   if (mobileShell) {
@@ -392,7 +436,11 @@ export function TopToolbar({
             collaborationEnabled={collaboration.enabled}
             shareHostStatus={shareHost.status}
             onNewProject={() => dialogs.setNewProjectDialogOpen(true)}
+            onNewWindow={canOpenNewProjectWindow() ? () => void openNewProjectWindow() : undefined}
             onOpenFromFile={() => void projectFiles.handleOpenFromFile()}
+            onOpenFromFileInNewWindow={
+              canOpenLocalProjectInNewWindow() ? () => void openProjectInNewWindow() : undefined
+            }
             onOpenFromUrl={() => projectFiles.setProjectUrlDialogOpen(true)}
             onOpenGallery={() => dialogs.setGalleryDialogOpen(true)}
             onImportQgisProject={() => void projectFiles.handleImportQgisProject()}
@@ -403,6 +451,11 @@ export function TopToolbar({
                 if (error) projectFiles.setActionError(error);
               });
             }}
+            onOpenRecentInNewWindow={
+              canOpenLocalProjectInNewWindow()
+                ? (path) => void openProjectInNewWindow(path)
+                : undefined
+            }
             onOpenHistory={onOpenProjectHistory}
             onSave={() => void projectFiles.handleSave()}
             onSaveAs={() => void projectFiles.handleSaveAs()}

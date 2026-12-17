@@ -1,3 +1,4 @@
+import { markLayerAsProcessingOutput } from "../../lib/processing-output";
 import {
   arcgisLocatorRequiresStructuredInput,
   arcgisLocatorStructuredFields,
@@ -11,10 +12,9 @@ import {
   GEOCODING_PROVIDERS,
   getGeocodingProvider,
   matchCsvColumnsToLocatorFields,
-  nextDelayMs,
   normalizeGeocodingProviderId,
-  resolveGeocoderConfig,
   rowCap,
+  runGeocodeBatch,
   useAppStore,
 } from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
@@ -33,10 +33,11 @@ import type { Feature, FeatureCollection, Point } from "geojson";
 import { Loader2, MapPin, Upload, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { useTranslation } from "react-i18next";
+import { useResolvedGeocoderConfig } from "../../hooks/useResolvedGeocoderConfig";
 import { parseDelimitedTextRows } from "../../lib/delimited-text";
 import { sniffDelimiter } from "../../lib/deck-viz-input";
 import { openLocalDataFileWithFallback } from "../../lib/tauri-io";
-import { isAbortError, layerNameFromFile, sleep, type ParsedCsv } from "./geocode-dialog-helpers";
+import { isAbortError, layerNameFromFile, type ParsedCsv } from "./geocode-dialog-helpers";
 import { GeocodeStructuredFieldsEditor } from "./GeocodeStructuredFieldsEditor";
 
 interface GeocodeDialogProps {
@@ -96,17 +97,17 @@ export function GeocodeDialog({ mapControllerRef }: GeocodeDialogProps): ReactEl
     }
   }, [open, geocodingPrefs.providerId, geocodingPrefs.locatorId, geocodingPrefs.locators]);
 
-  const config = useMemo(
-    () =>
-      resolveGeocoderConfig({
-        ...geocodingPrefs,
-        providerId,
-        ...(providerId === "arcgis-locator" && selectedLocatorId
-          ? { locatorId: selectedLocatorId }
-          : {}),
-      }),
+  const geocodingInput = useMemo(
+    () => ({
+      ...geocodingPrefs,
+      providerId,
+      ...(providerId === "arcgis-locator" && selectedLocatorId
+        ? { locatorId: selectedLocatorId }
+        : {}),
+    }),
     [geocodingPrefs, providerId, selectedLocatorId],
   );
+  const config = useResolvedGeocoderConfig(geocodingInput);
   const provider = getGeocodingProvider(providerId);
   const missingApiKey = geocoderNeedsApiKey(config) && !config.apiKey;
   const missingLocator = providerId === "arcgis-locator" && !config.locator;
@@ -212,45 +213,63 @@ export function GeocodeDialog({ mapControllerRef }: GeocodeDialogProps): ReactEl
 
     const features: Feature<Point>[] = [];
     const failed: number[] = [];
-    let lastStartedAt: number | null = null;
     let cancelled = false;
 
     try {
-      for (let i = 0; i < toProcess.length; i += 1) {
-        const request = toProcess[i];
-        const wait = nextDelayMs(lastStartedAt, performance.now(), interval);
-        if (wait > 0) await sleep(wait, signal);
-        lastStartedAt = performance.now();
-        appendLog(
-          t("geocode.progress", {
-            current: i + 1,
-            total: toProcess.length,
-            address: request.address,
-          }),
-        );
-        try {
-          const results = await geocodeForward(request.address, {
+      // Paced, retried while the geocoder refuses requests for now, and stopped
+      // once it keeps refusing them; a cancel rejects with an AbortError.
+      const stop = await runGeocodeBatch(
+        toProcess,
+        (request) =>
+          geocodeForward(request.address, {
             signal,
             config,
             limit: 1,
             attributes: providerId === "arcgis-locator" && keepAttributes,
             ...(request.structuredFields ? { structuredFields: request.structuredFields } : {}),
-          });
-          const feature = results[0]
-            ? geocodeMatchToFeature(results[0], request.row, {
-                attributes: providerId === "arcgis-locator" && keepAttributes,
-              })
-            : null;
-          if (feature) features.push(feature);
-          else failed.push(request.index + 1);
-        } catch (requestError) {
-          // A cancel propagates to stop the whole batch; any other per-request
-          // failure (e.g. an HTTP 429) is logged and the row is recorded as a
-          // miss so the remaining rows still run.
-          if (isAbortError(requestError)) throw requestError;
-          appendLog(t("geocode.error", { message: (requestError as Error).message }));
-          failed.push(request.index + 1);
-        }
+          }),
+        {
+          signal,
+          intervalMs: interval,
+          onRequest: (request, index) =>
+            appendLog(
+              t("geocode.progress", {
+                current: index + 1,
+                total: toProcess.length,
+                address: request.address,
+              }),
+            ),
+          onRetry: ({ delayMs, error }) =>
+            appendLog(
+              t("geocode.retrying", {
+                status: error.code,
+                count: Math.max(1, Math.ceil(delayMs / 1000)),
+              }),
+            ),
+          onResult: (request, results) => {
+            const feature = results[0]
+              ? geocodeMatchToFeature(results[0], request.row, {
+                  attributes: providerId === "arcgis-locator" && keepAttributes,
+                })
+              : null;
+            if (feature) features.push(feature);
+            else failed.push(request.index + 1);
+          },
+          // A failed row is logged and recorded as a miss, and the remaining
+          // rows still run.
+          onError: (request, requestError) => {
+            appendLog(t("geocode.error", { message: (requestError as Error).message }));
+            failed.push(request.index + 1);
+          },
+        },
+      );
+      if (stop) {
+        appendLog(
+          t("geocode.stoppedRefused", { status: stop.error.code, count: stop.notSent.length }),
+        );
+        // The rows never sent are misses too, so the summary adds up and the
+        // list of rows with no match names every row to try again.
+        for (const rest of stop.notSent) failed.push(rest.index + 1);
       }
     } catch (error) {
       if (isAbortError(error)) cancelled = true;
@@ -263,6 +282,7 @@ export function GeocodeDialog({ mapControllerRef }: GeocodeDialogProps): ReactEl
         features,
       };
       const layerId = addGeoJsonLayer(layerNameFromFile(csv.fileName), fc);
+      markLayerAsProcessingOutput(layerId);
       const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
       if (layer && shouldZoomToNewLayers()) mapControllerRef.current?.fitLayer(layer);
     }

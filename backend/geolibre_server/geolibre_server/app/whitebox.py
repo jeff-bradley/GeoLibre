@@ -16,17 +16,18 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from geolibre_server.vector_ops import MAX_FEATURES as MAX_LAYER_FEATURES
 from geolibre_server.workers import load_worker_source, worker_path
 
 from . import conversion
+from .artifact_store import PerTenantArtifactStore
+from .fs_sandbox import is_sandbox_confined, is_within_roots, pinned_working_directory
 from .job_manager import JobManager
 from .runtime import (
     RUNTIME_CATALOG_TIMEOUT_SECS,
-    RUNTIME_DISCOVERY_TIMEOUT_SECS,
     RUNTIME_SETUP_TIMEOUT_SECS,
     JobState,
     RuntimeBootstrapError,
@@ -35,7 +36,10 @@ from .runtime import (
     _runtime_setup_env,
     _subprocess_startup_kwargs,
     _uv_executable,
-    _venv_python,
+    check_python_import,
+    ensure_managed_venv,
+    resolve_configured_python,
+    run_runtime_setup_command,
 )
 from .runtime import (
     _utc_now as _utc_now,
@@ -111,48 +115,21 @@ _JOB_MANAGER = JobManager(
 _JOBS: dict[str, JobState] = _JOB_MANAGER.jobs
 _JOBS_LOCK = _JOB_MANAGER.lock
 _RUNTIME_SETUP_LOCK = threading.Lock()
+_ARTIFACT_STORE = PerTenantArtifactStore("geolibre-whitebox")
 
 
 def _check_python_import(python_executable: str) -> None:
     """Raise if a Python executable cannot import ``whitebox_workflows``."""
-    try:
-        completed = subprocess.run(
-            [
-                python_executable,
-                "-c",
-                "import whitebox_workflows as wbw; print(getattr(wbw, '__version__', 'unknown'))",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=_clean_env(),
-            timeout=RUNTIME_DISCOVERY_TIMEOUT_SECS,
-            **_subprocess_startup_kwargs(),
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeBootstrapError(
-            f"{python_executable}: import timed out after {RUNTIME_DISCOVERY_TIMEOUT_SECS} seconds"
-        ) from exc
-    if completed.returncode != 0:
-        detail = (
-            completed.stderr.strip()
-            or completed.stdout.strip()
-            or "whitebox_workflows import failed"
-        )
-        raise RuntimeBootstrapError(f"{python_executable}: {detail}")
+    check_python_import(
+        python_executable,
+        "import whitebox_workflows as wbw; print(getattr(wbw, '__version__', 'unknown'))",
+        fallback_error="whitebox_workflows import failed",
+    )
 
 
 def _explicit_runtime_python() -> str | None:
     """Return an explicitly configured Whitebox Python executable."""
-    path = os.environ.get("WBW_EXTERNAL_PYTHON") or os.environ.get("WBW_PYTHON")
-    if not path:
-        return None
-    resolved = str(Path(path).expanduser())
-    if os.path.isfile(resolved) and os.access(resolved, os.X_OK):
-        return resolved
-    raise RuntimeBootstrapError(f"Configured Whitebox Python is not executable: {path}")
+    return resolve_configured_python(("WBW_EXTERNAL_PYTHON", "WBW_PYTHON"), label="Whitebox")
 
 
 def _managed_runtime_dir() -> Path:
@@ -165,53 +142,26 @@ def _managed_runtime_dir() -> Path:
 
 def _run_runtime_setup_command(command: list[str]) -> None:
     """Run a uv command used to create or update the managed runtime."""
-    completed = subprocess.run(
+    run_runtime_setup_command(
         command,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        label="Whitebox",
         env=_runtime_setup_env(),
         timeout=RUNTIME_SETUP_TIMEOUT_SECS,
-        **_subprocess_startup_kwargs(),
     )
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip()
-        raise RuntimeBootstrapError(
-            f"Whitebox runtime setup failed while running {' '.join(command)}. {detail}"
-        )
 
 
 def _ensure_managed_runtime() -> str:
     """Create or update the managed Whitebox runtime and return its Python."""
-    env_dir = _managed_runtime_dir()
-    python = _venv_python(env_dir)
-    with _RUNTIME_SETUP_LOCK:
-        if python.exists():
-            try:
-                _check_python_import(str(python))
-                return str(python)
-            except RuntimeBootstrapError:
-                pass
-
-        uv = _uv_executable()
-        env_dir.parent.mkdir(parents=True, exist_ok=True)
-        if not python.exists():
-            _run_runtime_setup_command(
-                [
-                    uv,
-                    "venv",
-                    "--python",
-                    WHITEBOX_PYTHON_VERSION,
-                    str(env_dir),
-                ]
-            )
-        _run_runtime_setup_command(
-            [uv, "pip", "install", "--python", str(python), WHITEBOX_RUNTIME_PACKAGE]
-        )
-        _check_python_import(str(python))
-        return str(python)
+    return ensure_managed_venv(
+        _managed_runtime_dir(),
+        python_version=WHITEBOX_PYTHON_VERSION,
+        packages=(WHITEBOX_RUNTIME_PACKAGE,),
+        check_import=_check_python_import,
+        lock=_RUNTIME_SETUP_LOCK,
+        label="Whitebox",
+        uv_executable_fn=lambda: _uv_executable(),
+        run_setup_fn=_run_runtime_setup_command,
+    )
 
 
 def _runtime_python() -> tuple[str, bool]:
@@ -593,8 +543,7 @@ def _safe_output_stem(tool_id: str, parameter_name: str) -> str:
 def _default_output_path(tool_id: str, parameter_name: str, kind: str) -> str:
     """Return a temporary output path for a Whitebox output parameter."""
     ext = _output_extension(kind)
-    folder = Path(tempfile.gettempdir()) / "geolibre-whitebox"
-    folder.mkdir(parents=True, exist_ok=True)
+    folder = _ARTIFACT_STORE.tenant_dir(gettempdir=tempfile.gettempdir, create=True)
     unique = uuid.uuid4().hex[:8]
     stem = _safe_output_stem(tool_id, parameter_name)
     return str(folder / f"{stem}_{unique}{ext}")
@@ -710,10 +659,10 @@ def _ensure_within_roots(path_value: str) -> None:
         HTTPException: 403 when a root allowlist is configured and the resolved
             path lies outside every allowlisted root.
     """
-    # _is_within_roots returns True when no allowlist is configured, so this is a
+    # is_within_roots returns True when no allowlist is configured, so this is a
     # no-op on desktop and only confines paths in the Docker/web build.
     try:
-        within_roots = conversion._is_within_roots(Path(path_value).expanduser())
+        within_roots = is_within_roots(Path(path_value).expanduser())
     except ValueError as error:
         # e.g. an embedded NUL byte makes Path.resolve() raise; reject with a 403
         # rather than letting it surface as an uncaught 500.
@@ -771,34 +720,14 @@ def _split_multi_paths(value: str) -> list[str]:
 
 
 def _pinned_working_directory(absolute_paths: list[str]) -> str:
-    """Choose the root to pin the non-batch subprocess cwd to.
-
-    Prefer the active tenant workspace when tenant confinement is configured,
-    otherwise the allowlisted root that already contains one of the run's
-    (validated) absolute path arguments, falling back to the first root.
-    """
-    from .tenant import is_tenant_workspaces_configured, tenant_workspace_root
-
-    if is_tenant_workspaces_configured():
-        tenant_root = tenant_workspace_root()
-        if tenant_root is None:
-            raise HTTPException(
-                status_code=403,
-                detail="Path is outside the allowed processing directories",
-            )
-        tenant_root.mkdir(parents=True, exist_ok=True)
-        return str(tenant_root)
-    for path in absolute_paths:
-        resolved = Path(path).expanduser().resolve()
-        for root in conversion._CONVERSION_ROOTS:
-            if resolved == Path(root) or resolved.is_relative_to(root):
-                return root
-    return conversion._CONVERSION_ROOTS[0]
+    """Choose the root to pin the non-batch subprocess cwd to."""
+    return pinned_working_directory(absolute_paths)
 
 
 def _prepare_arguments(
     request: WhiteboxRunRequest,
     temp_paths: list[Path],
+    generated_output_paths: list[Path] | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Prepare a Whitebox JSON argument payload from a run request.
 
@@ -861,7 +790,10 @@ def _prepare_arguments(
     for name, spec in specs.items():
         kind = str(spec.get("kind") or "")
         if kind.endswith("_out") and not args.get(name) and not working_directory:
-            args[name] = _default_output_path(request.tool_id, name, kind)
+            default_path = _default_output_path(request.tool_id, name, kind)
+            args[name] = default_path
+            if generated_output_paths is not None:
+                generated_output_paths.append(Path(default_path))
 
     # When a root allowlist is configured and this is not a batch run, pin the
     # subprocess working directory to an allowlisted root. Whitebox resolves a
@@ -873,9 +805,7 @@ def _prepare_arguments(
     # generated so their `not working_directory` condition still holds. The root
     # is chosen from the run's absolute paths (so multi-root deployments resolve
     # relative paths under the right root), falling back to the first root.
-    from .tenant import is_tenant_workspaces_configured
-
-    roots_confined = bool(conversion._CONVERSION_ROOTS) or is_tenant_workspaces_configured()
+    roots_confined = is_sandbox_confined()
     if working_directory is None and roots_confined:
         working_directory = _pinned_working_directory(absolute_paths)
 
@@ -944,15 +874,37 @@ def _extract_outputs(
     return outputs
 
 
-def _raster_output_paths(args: dict[str, Any], tool: dict[str, Any] | None) -> list[str]:
-    """Return existing filesystem paths declared as raster outputs."""
+def _raster_output_paths(
+    args: dict[str, Any],
+    tool: dict[str, Any] | None,
+    working_directory: str | None = None,
+    allowed_temp_paths: list[Path] | None = None,
+) -> list[str]:
+    """Return existing confined filesystem paths declared as raster outputs."""
+    allowed_temps: set[Path] = set()
+    for temp in allowed_temp_paths or ():
+        try:
+            allowed_temps.add(temp.resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
     paths: list[str] = []
     for param in (tool or {}).get("params", []):
         if not isinstance(param, dict) or str(param.get("kind") or "") != "raster_out":
             continue
         value = args.get(str(param.get("name") or ""))
-        if isinstance(value, str) and value.strip() and Path(value).is_file():
-            paths.append(value)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        resolved_str = _resolve_output_value(value, working_directory)
+        if not isinstance(resolved_str, str) or not resolved_str.strip():
+            continue
+        try:
+            resolved = Path(resolved_str).resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved not in allowed_temps and not is_within_roots(resolved):
+            continue
+        if resolved.is_file():
+            paths.append(str(resolved))
     return paths
 
 
@@ -961,9 +913,14 @@ def _ensure_raster_outputs_are_cogs(
     tool: dict[str, Any] | None,
     on_message: Callable[[str], None],
     temp_paths: list[Path],
+    working_directory: str | None = None,
+    allowed_output_paths: list[Path] | None = None,
 ) -> None:
     """Convert striped Whitebox raster outputs to valid COGs in place."""
-    paths = _raster_output_paths(args, tool)
+    allowed_paths = [*temp_paths, *(allowed_output_paths or ())]
+    paths = _raster_output_paths(
+        args, tool, working_directory=working_directory, allowed_temp_paths=allowed_paths
+    )
     if not paths:
         return
     python = conversion._runtime_python()
@@ -1061,9 +1018,10 @@ def _raise_if_cancelled(job_id: str) -> None:
 def _run_job(job_id: str, request: WhiteboxRunRequest) -> None:
     """Run a Whitebox job in a background thread."""
     temp_paths: list[Path] = []
+    generated_output_paths: list[Path] = []
     try:
         _job_update(job_id, status="running")
-        args, working_directory = _prepare_arguments(request, temp_paths)
+        args, working_directory = _prepare_arguments(request, temp_paths, generated_output_paths)
         _raise_if_cancelled(job_id)
         session = create_runtime_session(
             include_pro=request.include_pro,
@@ -1083,6 +1041,8 @@ def _run_job(job_id: str, request: WhiteboxRunRequest) -> None:
             request.tool,
             lambda message: _append_job_message(job_id, message),
             temp_paths,
+            working_directory=working_directory,
+            allowed_output_paths=generated_output_paths,
         )
         _raise_if_cancelled(job_id)
         _job_update(
@@ -1210,6 +1170,12 @@ def whitebox_job(job_id: str):
     return job
 
 
+@router.get("/jobs/{job_id}/stream")
+async def whitebox_job_stream(job_id: str, request: Request):
+    """Stream live Server-Sent Events (SSE) progress updates for a Whitebox job."""
+    return _JOB_MANAGER.make_sse_response(job_id, request=request)
+
+
 @router.post("/jobs/{job_id}/cancel")
 def whitebox_cancel(job_id: str):
     """Request cancellation of a pending or running Whitebox job.
@@ -1283,16 +1249,14 @@ def whitebox_output(path: str):
         raise HTTPException(status_code=400, detail="Only JSON outputs can be read")
     if output_path not in _known_output_paths():
         raise HTTPException(status_code=403, detail="Path is not a known Whitebox output")
-    if conversion._CONVERSION_ROOTS:
-        # Allow server-generated default outputs under the Whitebox temp dir as
-        # well as paths confined within GEOLIBRE_CONVERSION_ROOTS.
-        default_temp_dir = Path(tempfile.gettempdir()) / "geolibre-whitebox"
+    if is_sandbox_confined():
+        # Allow server-generated default outputs under the calling tenant's
+        # Whitebox artifact dir as well as paths confined within active sandbox roots.
         resolved_output = Path(output_path).resolve()
-        in_default_tmp = (
-            resolved_output == default_temp_dir.resolve()
-            or resolved_output.is_relative_to(default_temp_dir.resolve())
+        in_default_tmp = _ARTIFACT_STORE.is_managed_path(
+            resolved_output, gettempdir=tempfile.gettempdir
         )
-        if not in_default_tmp and not conversion._is_within_roots(resolved_output):
+        if not in_default_tmp and not is_within_roots(resolved_output):
             raise HTTPException(
                 status_code=403, detail="Output path is outside the allowed directories"
             )

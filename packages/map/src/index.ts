@@ -29,6 +29,13 @@ export { rendererCapabilities } from "./renderer-capabilities";
 export { resolveMapCrs, type ResolvedMapCrs } from "./map-crs";
 export { requestInitialMapCrsFrame } from "./active-map-crs";
 export {
+  WMTS_PROXY_PATH,
+  WMTS_TILE_PROTOCOL,
+  ensureWmtsTileProtocol,
+  setWmtsTileFetcher,
+  type WmtsTileFetcher,
+} from "./wmts-tile-protocol";
+export {
   isMapboxSupportedLayer,
   mapboxUnsupportedStyleSettings,
   type MapboxUnsupportedStyleSetting,
@@ -220,7 +227,11 @@ export {
   unregisterPMTilesArchive,
   unregisterPMTilesSource,
 } from "./pmtiles-archive";
-export { setExternalDeckLayerOrderHandler } from "./layer-sync";
+export {
+  nextSourceReloadRevision,
+  normalizeSourceReloadRevision,
+  setExternalDeckLayerOrderHandler,
+} from "./layer-sync";
 export {
   createPMTilesStoreLayer,
   pmtilesNativeLayerIds,
@@ -273,3 +284,82 @@ export {
   type StreamingSubscriptionHandle,
   type StreamingTransportAdapters,
 } from "./streaming-controller";
+export {
+  createCachedCogRangeClient,
+  getByteRangeCache,
+  hasSensitiveAuthHeaders,
+  MAX_CACHED_BYTE_RANGE_BYTES,
+  parseHttpByteRangeHeader,
+  setByteRangeCache,
+  type ByteRangeCache,
+  type ByteRangeCacheEntry,
+  type ByteRangeCacheMeta,
+  type CogClientResponseLike,
+  type CogRangeClientLike,
+} from "./range-cache";
+export {
+  buildGeoArrowBinaryData,
+  buildGeoArrowDeckLayerDescriptor,
+  buildGeoArrowDeckOptionsFromLayer,
+  canRenderLayerWithGeoArrowDeck,
+  evaluateGeoArrowBrushMask,
+  getGeoArrowDeckOverlayHost,
+  onGeoArrowDeckOverlayHostChange,
+  parseCssColorRgba,
+  releaseSharedGeoArrowDeckLayers,
+  resolveGeoArrowPickedFeature,
+  setGeoArrowDeckOverlayHost,
+  syncSharedGeoArrowDeckLayers,
+  triangulatePolygonRingsInto,
+  type DeckBinaryAttribute,
+  type DeckBinaryLinesSection,
+  type DeckBinaryPointsSection,
+  type DeckBinaryPolygonsSection,
+  type GeoArrowBinaryData,
+  type GeoArrowBinaryPaths,
+  type GeoArrowBinaryPoints,
+  type GeoArrowBinaryPolygons,
+  type GeoArrowBrushPredicate,
+  type GeoArrowDeckLayerDescriptor,
+  type GeoArrowDeckOptions,
+  type GeoArrowDeckOverlayHost,
+  type RgbaTuple,
+} from "./geoarrow-deck-layer";
+export {
+  buildColorRampLut,
+  compileRasterGlslShader,
+  compileRasterWgslShader,
+  detectRasterGpuBackend,
+  detectRasterGpuBackendAsync,
+  evaluateRasterShaderCpu,
+  packRasterShaderUniforms,
+  parseBandMathExpression,
+  spectralIndexFormula,
+  type BandMathNode,
+  type ContrastStretchMode,
+  type RasterGpuBackend,
+  type RasterShaderSpec,
+  type SpectralIndexPreset,
+} from "./raster-shader-pipeline";
+export {
+  disposeSharedRasterShaderHost,
+  getSharedRasterShaderHost,
+  packBandsToRgbaSlices,
+  RasterShaderRuntimeHost,
+  type RasterShaderHostCacheStats,
+  type RasterShaderHostOptions,
+  type RasterShaderRenderResult,
+  type WebGl2ContextLike,
+  type WebGpuBufferLike,
+  type WebGpuCommandEncoderLike,
+  type WebGpuDeviceLike,
+  type WebGpuRenderPassEncoderLike,
+  type WebGpuTextureLike,
+} from "./raster-shader-host";
+export {
+  isValidPersistedShaderSpec,
+  referencedBandsForShaderSpec,
+  renderCogTileWithShader,
+  resolveCogShaderSpec,
+  unpackRgbaTileToBands,
+} from "./cog-imagery";

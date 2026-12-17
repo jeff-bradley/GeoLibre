@@ -2002,7 +2002,58 @@ describe("ArcgisEngine 3D scenes", () => {
     assert.equal(makeEngine().engine.readProjection(), "mercator");
   });
 
-  it("writes heading and tilt through goTo, clamped to the project's pitch limit", () => {
+  it("reports non-Mercator 2D spatial references via readDisplayWkid", () => {
+    const webMercator = makeEngine();
+    (webMercator.rawView as { spatialReference: unknown }).spatialReference = {
+      wkid: 3857,
+      isWebMercator: true,
+    };
+    assert.equal(webMercator.engine.readDisplayWkid(), null);
+
+    (webMercator.rawView as { spatialReference: unknown }).spatialReference = {
+      wkid: 102100,
+    };
+    assert.equal(webMercator.engine.readDisplayWkid(), null);
+
+    const plateCarree = makeEngine();
+    (plateCarree.rawView as { spatialReference: unknown }).spatialReference = {
+      wkid: 4326,
+      isWebMercator: false,
+      isWGS84: true,
+    };
+    assert.equal(plateCarree.engine.readDisplayWkid(), 4326);
+
+    const robinson = makeEngine();
+    (robinson.rawView as { spatialReference: unknown }).spatialReference = {
+      wkid: 54030,
+      isWebMercator: false,
+    };
+    assert.equal(robinson.engine.readDisplayWkid(), 54030);
+
+    const globe = makeSceneEngine("global");
+    (globe.rawView as { spatialReference: unknown }).spatialReference = {
+      wkid: 4326,
+      isWebMercator: false,
+    };
+    assert.equal(globe.engine.readDisplayWkid(), null);
+  });
+
+  it("finishes a running orientation reset when the other one starts (#4137)", async () => {
+    const { engine, goTo } = makeSceneEngine();
+    const last = () => goTo.at(-1) as { target: unknown; options: unknown };
+    engine.resetNorth();
+    assert.deepEqual(last(), { target: { heading: 0 }, options: { duration: 300 } });
+    engine.resetPitch();
+    assert.deepEqual(last().target, { heading: 0, tilt: 0 });
+    // The goTo settling ends the reset, and with it what is carried over.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    engine.resetPitch();
+    assert.deepEqual(last().target, { tilt: 0 });
+    engine.resetNorth();
+    assert.deepEqual(last().target, { heading: 0, tilt: 0 });
+  });
+
+  it("writes heading and tilt through goTo, clamped to the project's pitch limit", async () => {
     const { engine, goTo, rawView } = makeSceneEngine();
     engine.applyMapPreferences(PREFERENCES);
     assert.equal((rawView.constraints as { tilt: { max: number } }).tilt.max, 60);
@@ -2015,6 +2066,7 @@ describe("ArcgisEngine 3D scenes", () => {
     assert.equal(goTo.length, count + 1);
     engine.resetNorthPitch();
     assert.deepEqual((goTo.at(-1) as { target: unknown }).target, { heading: 0, tilt: 0 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
     engine.resetPitch();
     assert.deepEqual((goTo.at(-1) as { target: unknown }).target, { tilt: 0 });
     engine.flyTo({ bearing: 10, pitch: 30 });

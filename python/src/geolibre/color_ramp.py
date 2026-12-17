@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import decimal
 import math
+import numbers
 from typing import Any
 
 # Mirror of VECTOR_COLOR_RAMPS in packages/core/src/color-ramp.ts. Keep the
@@ -80,7 +81,20 @@ def interpolate_hex(start: str, end: str, ratio: float) -> str:
 
     Returns:
         The interpolated ``#rrggbb`` color.
+
+    Raises:
+        ValueError: If ``ratio`` is not a finite number in ``[0, 1]``.
     """
+    if isinstance(ratio, bool) or not isinstance(ratio, (numbers.Real, decimal.Decimal)):
+        raise ValueError(f"ratio must be a finite number between 0 and 1, got {ratio!r}")
+    if isinstance(ratio, decimal.Decimal):
+        invalid_ratio = not ratio.is_finite() or ratio < 0 or ratio > 1
+    else:
+        # Range-check before math.isfinite: it converts to float and raises
+        # OverflowError for huge ints such as 10**1000.
+        invalid_ratio = ratio < 0 or ratio > 1 or not math.isfinite(ratio)
+    if invalid_ratio:
+        raise ValueError(f"ratio must be a finite number between 0 and 1, got {ratio!r}")
     sr, sg, sb = _parse_hex(start)
     er, eg, eb = _parse_hex(end)
     return _to_hex(
@@ -272,9 +286,11 @@ def graduated_stops(
     count = min(12, max(2, int(class_count)))
     numeric: list[float] = []
     for value in values:
+        if isinstance(value, bool):
+            continue
         try:
             number = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         # Match Number.isFinite: drop NaN/inf the way the TS filter does.
         if math.isfinite(number):

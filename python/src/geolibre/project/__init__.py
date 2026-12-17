@@ -18,19 +18,33 @@ from ._constants import (
 from .credentials import (
     _CREDENTIAL_FIELD_NAMES,
     _CREDENTIAL_URL_PARAMS,
+    _EMBEDDED_URL_RE,
+    _GEOJSON_DATA_KEYS,
+    _GEOJSON_PAYLOAD_TYPES,
     _HEADER_FIELD_NAMES,
     _HEADER_REFERENCE_ONLY,
     _LAYER_CREDENTIAL_FIELDS,
     _MAX_REDACT_DEPTH,
+    _STANDALONE_URL_SCHEME_RE,
+    _WHITESPACE_OR_ANGLE_RE,
     PUBLISHABLE_PLUGIN_SETTINGS,
+    _is_coordinate_tree,
+    _is_geojson_payload,
     _normalize_credential_name,
+    _preserve_layer_geojson_payload,
     _publishable_plugin_settings,
     _redact_config,
+    _redact_layer_config_field,
+    _redact_model_graph,
+    _redact_single_url,
     _redact_url,
+    _split_unbalanced_trailing_parens,
     _sweep_layer_credentials,
+    redact_app_parameter,
     redact_credentials,
     redact_layer,
     redact_layer_field,
+    redact_model,
     redact_url,
 )
 from .expressions import (
@@ -53,12 +67,34 @@ from .expressions import (
 from .fetch import (
     _GEOJSON_OPENER,
     _MAX_GEOJSON_BYTES,
-    _NAT64_LOCAL,
-    _NAT64_WELL_KNOWN,
     _assert_public_url,
     _is_public_ip,
     _PublicOnlyRedirectHandler,
     load_featurecollection,
+)
+from .interactive import (
+    _ISO_DAY_RE,
+    BIVARIATE_GRID_SIZES,
+    BIVARIATE_METHODS,
+    BIVARIATE_PALETTE_4X4,
+    BIVARIATE_PALETTE_IDS,
+    BIVARIATE_PALETTES_3X3,
+    LAYER_DERIVATION_KINDS,
+    QUICK_FILTER_DATE_KINDS,
+    QUICK_FILTER_KINDS,
+    QUICK_FILTER_TEXT_OPERATORS,
+    VECTOR_TOOL_LAYER_PARAM_KEYS,
+    _compute_bivariate_breaks,
+    _finite_bound,
+    _lerp_finite,
+    _normalize_string_list,
+    _normalize_string_mapping,
+    _to_strict_finite,
+    _validate_iso_day,
+    build_bivariate_style,
+    coerce_quick_filter,
+    layer_derivation,
+    quick_filter,
 )
 from .layers import (
     DEFAULT_LAYER_STYLE,
@@ -109,6 +145,26 @@ from .metadata import (
     layer_metadata,
     normalize_layer_metadata,
 )
+from .models import (
+    _MODEL_UNSET,
+    APP_PARAMETER_ID_RE,
+    APP_PARAMETER_TYPES,
+    MAX_MODEL_BODY_DEPTH,
+    MODEL_NODE_KINDS,
+    MODEL_TOOL_PROVIDERS,
+    _model_finite_number,
+    _model_non_empty_str,
+    _normalize_aoi_geometry,
+    _parse_date_pair,
+    _validate_aoi_ring,
+    app_parameter,
+    coerce_app_parameter,
+    model_graph_edge,
+    model_graph_node,
+    processing_model,
+    processing_model_graph,
+    processing_model_step,
+)
 from .plugins import (
     COMPONENTS_PLUGIN_ID,
     CONTROL_POSITIONS,
@@ -149,6 +205,7 @@ from .raster import (
     PLANETARY_COMPUTER_SOURCE_KIND,
     _finite_number,
     _format_number,
+    _is_zarr_selector_value,
     _planetary_computer_datetime,
     _resolve_bounds,
     cog_layer,
@@ -231,6 +288,18 @@ from .story import (
     story_chapter,
     story_map_settings,
 )
+from .streaming import (
+    _STREAMING_ABSOLUTE_URI_SCHEME_RE,
+    STREAMING_GEOFENCE_KINDS,
+    STREAMING_PROTOCOL_SCHEMES,
+    STREAMING_PROTOCOLS,
+    _coerce_streaming_geofences,
+    _streaming_positive_int,
+    _streaming_positive_number,
+    _streaming_wgs84_pair,
+    streaming_geofence,
+    streaming_layer,
+)
 from .styles import (
     _LABEL_ENUMS,
     _LABEL_OPTIONS,
@@ -247,6 +316,16 @@ from .styles import (
 )
 
 PROJECT_VERSION: str = _PROJECT_CONSTANTS["PROJECT_VERSION"]
+
+#: Canonical GeoLibre layer types, loaded from ``project-constants.json``
+#: (synced with ``packages/core/src/project-constants.json``).
+LAYER_TYPES: tuple[str, ...] = tuple(_PROJECT_CONSTANTS["LAYER_TYPES"])
+
+#: Layer types that support vector styling in MCP preview surfaces, loaded
+#: from ``project-constants.json`` (shared with ``@geolibre/core``).
+PREVIEW_VECTOR_STYLE_TYPES: frozenset[str] = frozenset(
+    _PROJECT_CONSTANTS["PREVIEW_VECTOR_STYLE_TYPES"]
+)
 
 
 # Loaded from project-constants.json (synced with packages/core/src/project-constants.json).

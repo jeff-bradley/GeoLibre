@@ -39,7 +39,11 @@ import {
   installMapTransformCompat,
   type ProjectedCameraLike,
 } from "./map-transform-compat";
-import { isInitialMapCrsFrameRequested, notifyMapCrsChange } from "./active-map-crs";
+import {
+  isInitialMapCrsFrameRequested,
+  notifyMapCrsChange,
+  notifyMapDisplayCrsChange,
+} from "./active-map-crs";
 import { transformTileRequest } from "./tile-request-headers";
 import {
   type BuiltInMapControl,
@@ -57,6 +61,7 @@ import {
 import { MapControllerHighlight } from "./map-controller-highlight";
 export { storyScaledPaintValue } from "./map-controller-layers";
 export { geolocateControlFactory, TERRAIN_SETTINGS_CLOSE_EVENT } from "./map-controller-controls";
+import { resetOrientation } from "./orientation-reset";
 export { TERRAIN_SETTINGS_EVENT } from "./map-controller-terrain";
 
 // Before any `Map` is constructed: re-expose `map.transform` for the packages
@@ -182,6 +187,7 @@ export class MapController extends MapControllerHighlight implements MapEngine {
     // redundant jumpTo that can interrupt the initial camera.
     const handleStyleReady = () => {
       this.styleReady = true;
+      this.resetLayerSyncCache();
       // Retried here because the constructor call above is a no-op if the
       // painter does not exist yet: it leaves support undecided rather than
       // declaring blending unavailable, and this is the "next call" that
@@ -189,14 +195,16 @@ export class MapController extends MapControllerHighlight implements MapEngine {
       // are installed once), so the repeat costs a feature probe.
       if (this.map) installLayerBlendModes(this.map);
       this.enforceProjection();
+      notifyMapDisplayCrsChange();
       this.addTerrainSource();
       // If the Terrain control was switched on before the style finished
       // loading, the DEM source didn't exist yet and auto-enable was deferred;
       // now that the source is in, turn terrain on so the toggle isn't dropped.
       if (this.terrainEnablePending) this.autoEnableTerrain();
-      this.applyBasemapVisibility();
-      this.applyBasemapOpacity();
-      this.applyBasemapLabelLanguage();
+      const styleLayers = this.map?.getStyle().layers ?? [];
+      this.applyBasemapVisibility(styleLayers);
+      this.applyBasemapOpacity(styleLayers);
+      this.applyBasemapLabelLanguage(styleLayers);
       this.setBlankBackgroundColor(this.blankBackgroundColor);
       this.addLayerControl();
       this.restoreHighlight();
@@ -204,6 +212,9 @@ export class MapController extends MapControllerHighlight implements MapEngine {
     this.map.on("style.load", handleStyleReady);
     this.map.once("load", handleStyleReady);
     this.map.once("idle", () => this.enforceProjection());
+    // Keep the Map CRS indicator aligned when projection changes directly via
+    // map.setProjection (for example from scripting/plugins) outside store preferences.
+    this.map.on("projectiontransition", () => notifyMapDisplayCrsChange());
     // Plugins can add native style layers directly (outside the layer store);
     // refresh the layer control on style changes so internal-flagged layers are
     // excluded reactively (debounced by the host).
@@ -344,7 +355,18 @@ export class MapController extends MapControllerHighlight implements MapEngine {
 
   destroy(): void {
     this.stopStoryCamera();
+    try {
+      this.clearGeoArrowDeckDescriptors();
+    } catch (error) {
+      console.warn(
+        "[GeoLibre] MapController: failed to clear GeoArrow deck layers on destroy",
+        error,
+      );
+    }
+    this.resetLayerSyncCache();
+    this.clearStyleSyncListeners();
     this.storyOpacities.clear();
+    this.pendingViewClamp = false;
     for (const dispose of this.searchDisposers) dispose();
     this.extentDrawingDispose?.();
     this.removeNavigationControl();
@@ -368,6 +390,7 @@ export class MapController extends MapControllerHighlight implements MapEngine {
     this.basemapOriginalTextFields.clear();
     this.abortPendingMapboxStyle();
     this.removeClusterZoomListener();
+    this.removeBasemapOcclusionZoomListener();
     this.removePendingNativeFilterListener();
     this.selectionDragGuardDispose?.();
     this.selectionDragGuardDispose = null;
@@ -961,10 +984,11 @@ export class MapController extends MapControllerHighlight implements MapEngine {
 
   /**
    * Animate the map back to north-up (bearing 0), leaving the center, zoom, and
-   * pitch untouched. Mirrors MapLibre's compass-control click.
+   * pitch untouched, unless a pitch reset is still running: that one is finished
+   * too (see {@link resetOrientation}).
    */
   resetNorth(): void {
-    this.map?.resetNorth();
+    if (this.map) resetOrientation(this.map, { bearing: 0 });
   }
 
   /**
@@ -972,18 +996,17 @@ export class MapController extends MapControllerHighlight implements MapEngine {
    * the center and zoom untouched.
    */
   resetNorthPitch(): void {
-    this.map?.resetNorthPitch();
+    if (this.map) resetOrientation(this.map, { bearing: 0, pitch: 0, roll: 0 });
   }
 
   /**
    * Animate the map back to flat (pitch 0), leaving the center, zoom, and
    * bearing untouched. The pitch counterpart to {@link resetNorth}, so the
-   * heading and tilt can be reset independently.
+   * heading and tilt can be reset independently; it likewise finishes a bearing
+   * reset that is still running.
    */
   resetPitch(): void {
-    // Match MapLibre's native resetNorth/resetNorthPitch 1s animation so the
-    // sibling orientation resets feel consistent (easeTo defaults to 300ms).
-    this.map?.easeTo({ pitch: 0, duration: 1000 });
+    if (this.map) resetOrientation(this.map, { pitch: 0 });
   }
 }
 

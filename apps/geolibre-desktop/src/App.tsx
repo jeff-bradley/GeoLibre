@@ -16,6 +16,7 @@ import { useProjectUrlLoader } from "./hooks/useProjectUrlLoader";
 import { useDataUrlLoader } from "./hooks/useDataUrlLoader";
 import { useStacUrlLoader } from "./hooks/useStacUrlLoader";
 import { useBeforeUnloadGuard } from "./hooks/useBeforeUnloadGuard";
+import { useDesktopWebviewGuard } from "./hooks/useDesktopWebviewGuard";
 import { useRecentProjectsPersistence } from "./hooks/useRecentProjectsPersistence";
 import { useLayerLibraryPersistence } from "./hooks/useLayerLibraryPersistence";
 import { useLastBasemapPersistence } from "./hooks/useLastBasemapPersistence";
@@ -32,6 +33,7 @@ import { useGroupDeploymentPolicy } from "./hooks/useGroupDeploymentPolicy";
 import { useUiProfileBootstrap } from "./hooks/useUiProfileBootstrap";
 import { useUndoRedoShortcuts } from "./hooks/useUndoRedoShortcuts";
 import { useWhiteboxToolUrl } from "./hooks/useWhiteboxToolUrl";
+import { useWindowTitle } from "./hooks/useWindowTitle";
 import { createAppAPI } from "./hooks/usePlugins";
 import { languageDirection } from "./i18n/languages";
 
@@ -42,7 +44,7 @@ export default function App() {
   // pick up the right-to-left direction together with the document `dir`.
   const { i18n, t } = useTranslation();
   const layoutOptions = useLayoutOptions();
-  const { themeMode, toggleThemeMode } = useThemeMode();
+  const { themeMode, setThemeMode, toggleThemeMode } = useThemeMode();
   // `onMapReady` fires again on every basemap swap (MapCanvas re-emits
   // controller-ready from its `style.load` handler) and hands back a freshly
   // built API object each time. Keep the first one: the identity feeds the
@@ -71,6 +73,8 @@ export default function App() {
   useRuntimeEnvironmentVariables();
   useUndoRedoShortcuts();
   useBeforeUnloadGuard();
+  useWindowTitle(startupProjectSettled);
+  useDesktopWebviewGuard();
   useWhiteboxToolUrl();
   useEditOutboxRunner();
   return (
@@ -96,6 +100,7 @@ export default function App() {
             startupProjectSettled={startupProjectSettled}
             mapAppAPI={mapAppAPI}
             themeMode={themeMode}
+            onSetThemeMode={setThemeMode}
             onToggleThemeMode={toggleThemeMode}
             onMapReady={handleMapReady}
           />

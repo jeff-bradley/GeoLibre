@@ -17,7 +17,7 @@ use std::io::Read;
 use std::path::Path;
 use tauri::Manager;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MbtilesMetadata {
     pub(crate) name: String,
@@ -38,24 +38,34 @@ pub(crate) async fn read_mbtiles_metadata(
     path: String,
 ) -> Result<MbtilesMetadata, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let canonical =
+            local_media_protocol::canonicalize_scoped_media_path(&app, &path, &[".mbtiles"])?;
         let pools = app.state::<local_media_protocol::LocalMediaPools>();
-        let pooled = pools.mbtiles.get_or_open(&path)?;
-        let connection = pooled
-            .connection
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        read_mbtiles_metadata_from_connection(&path, &connection)
+        let pooled = pools.mbtiles.get_or_open_canonical(&canonical)?;
+        pooled.metadata(&path)
     })
     .await
     .map_err(|error| format!("Could not join MBTiles metadata task: {error}"))?
 }
 
-fn read_mbtiles_metadata_from_connection(
+pub(crate) fn fallback_mbtiles_name(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("MBTiles Layer")
+        .to_string()
+}
+
+pub(crate) fn read_mbtiles_metadata_from_connection(
     path: &str,
     connection: &Connection,
-) -> Result<MbtilesMetadata, String> {
+) -> Result<(MbtilesMetadata, bool), String> {
     let metadata = read_metadata_rows(connection)?;
-    read_mbtiles_metadata_from_rows(path, connection, &metadata)
+    let has_explicit_name = metadata
+        .get("name")
+        .is_some_and(|value| !value.trim().is_empty());
+    let info = read_mbtiles_metadata_from_rows(path, connection, &metadata)?;
+    Ok((info, has_explicit_name))
 }
 
 pub(crate) fn read_mbtiles_metadata_from_rows(
@@ -134,6 +144,8 @@ fn read_mbtiles_zoom_range(
 
 pub(crate) const MAX_MBTILES_ZOOM: u32 = 30;
 const MAX_DECOMPRESSED_TILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_METADATA_ROWS: usize = 256;
+const MAX_METADATA_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 #[tauri::command]
 pub(crate) async fn read_mbtiles_tile(
@@ -144,8 +156,10 @@ pub(crate) async fn read_mbtiles_tile(
     y: u32,
 ) -> Result<tauri::ipc::Response, String> {
     let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let canonical =
+            local_media_protocol::canonicalize_scoped_media_path(&app, &path, &[".mbtiles"])?;
         let pools = app.state::<local_media_protocol::LocalMediaPools>();
-        pools.mbtiles.read_tile(&path, z, x, y)
+        pools.mbtiles.read_tile_canonical(&canonical, z, x, y)
     })
     .await
     .map_err(|error| format!("Could not join MBTiles tile task: {error}"))??;
@@ -195,9 +209,21 @@ fn read_metadata_rows(
         .map_err(|error| format!("Could not query MBTiles metadata: {error}"))?;
 
     let mut metadata = std::collections::BTreeMap::new();
+    let mut row_count: usize = 0;
+    let mut total_bytes: usize = 0;
     for row in rows {
+        row_count += 1;
+        if row_count > MAX_METADATA_ROWS {
+            return Err("MBTiles metadata exceeds maximum row limit".to_string());
+        }
         let (name, value) =
             row.map_err(|error| format!("Could not parse MBTiles metadata: {error}"))?;
+        total_bytes = total_bytes
+            .saturating_add(name.len())
+            .saturating_add(value.len());
+        if total_bytes > MAX_METADATA_TOTAL_BYTES {
+            return Err("MBTiles metadata exceeds maximum size limit".to_string());
+        }
         metadata.insert(name.to_ascii_lowercase(), value);
     }
     Ok(metadata)
@@ -348,5 +374,22 @@ mod tests {
         let bomb = encoder.finish().unwrap();
         let err = super::decompress_tile_data(bomb).expect_err("oversized gzip tile must fail");
         assert!(err.contains("exceeds the size limit"));
+    }
+
+    #[test]
+    fn read_metadata_rows_caps_row_count() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE metadata (name TEXT, value TEXT)", [])
+            .unwrap();
+        for idx in 0..(super::MAX_METADATA_ROWS + 5) {
+            conn.execute(
+                "INSERT INTO metadata (name, value) VALUES (?1, ?2)",
+                rusqlite::params![format!("key_{idx}"), "val"],
+            )
+            .unwrap();
+        }
+        let err = super::read_metadata_rows(&conn)
+            .expect_err("metadata table exceeding row limit must fail");
+        assert!(err.contains("row limit"));
     }
 }

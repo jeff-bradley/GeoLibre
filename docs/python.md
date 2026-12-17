@@ -393,7 +393,10 @@ m.on_layer_change(lambda e: print("layers", e["layerIds"]))
 | `add_video(urls, coordinates, name=, **style)` | Add a georeferenced video (four `[lng, lat]` corners). |
 | `add_arcgis_layer(url, name=, service=, tiled=False, sublayers=, rendering_rule=, max_features=, bounds=, attribution=, **style)` | Add an ArcGIS REST MapServer or ImageServer (`service="map"`/`"image"`, dynamic export or a validated public image cache with `tiled=True`) or a FeatureServer layer (`service="feature"`, features in view loaded when the project opens with the MapLibre renderer). Cached mode reads at most 2 MiB of metadata with a 30-second socket inactivity timeout and an elapsed-time check between reads and refuses dynamic-only options, incompatible grids and raw LERC. |
 | `add_arcgis_vector_tile_layer(url, name=, bounds=, attribution=)` | Add an ArcGIS VectorTileServer drawn with the service's own default style. The description (2 MiB cap) and style (8 MiB cap) are read now, each with a 30-second deadline, and stored on an `arcgis` layer exactly as the app saves one, so the project opens with the same cartography. Styles the app cannot draw are refused. No tokens or portal items. |
-| `add_zarr(url, variable, name=, selector=, clim=, colormap=, bounds=, crs=, spatial_dimensions=, icechunk_branch=None, **style)` | Add one variable of a Zarr data cube. Public HTTP(S) Icechunk repositories reopen on the saved branch: pass `icechunk_branch="main"` or an encoded `#icechunk=...` URL. Local session stores cannot be saved. Default `Map` exports redact credential query parameters from the URL, but `save_project(..., keep_credentials=True)` and the low-level `authoring.save_project` keep them, and `icechunk_branch` does not remove them. |
+| `add_zarr(url, variable, name=, selector=, clim=, colormap=, bounds=, crs=, spatial_dimensions=, icechunk_branch=None, **style)` | Add one variable of a Zarr data cube. `selector` picks a slice by array position (`{"time": {"selected": 0, "type": "index"}}`) or coordinate value (`{"band": "B04"}`; MapLibre renderer only, so use the position on the globe or ArcGIS). Public HTTP(S) Icechunk repositories reopen on the saved branch: pass `icechunk_branch="main"` or an encoded `#icechunk=...` URL. Local session stores cannot be saved. Default `Map` exports redact credential query parameters from the URL, but `save_project(..., keep_credentials=True)` and the low-level `authoring.save_project` keep them, and `icechunk_branch` does not remove them. |
+| `add_sql_query_layer(data, sql, name=, ...)` / `add_streaming_layer(name, protocol, url, ...)` | Add a DuckDB SQL query layer (snapshot + SQL definition) or a persisted real-time streaming layer (WebSocket, SSE, MQTT, or OGC SensorThings). |
+| `add_model(...)` / `remove_model(model)` / `list_models()` | Author, remove, or inspect reusable Model Builder workflows stored in the project. |
+| `add_app_parameter(...)` / `set_app_parameters(parameters)` / `remove_app_parameter(param_id)` / `list_app_parameters()` | Author, replace the full list of, remove, or list reactive `appParameters` controls (`number`, `select`, `boolean`, `date-range`, `aoi`); `set_app_parameters(parameters)` replaces all saved parameters rather than merging updates. |
 | `add_basemap(basemap)` / `set_basemap(basemap)` | Set the background basemap. |
 | `split_map(left_layers=None, right_layers=None, orientation=, position=, control_position=)` | Add a swipe (split-map) comparison slider between two layer sets. |
 | `set_map_legend(title=None, position=, group_by_layer=, visible=, collapsed=)` | Show the map legend (Controls → Legend), whose rows come from each visible layer's symbology. One per map; calling it again updates it. |
@@ -411,6 +414,9 @@ m.on_layer_change(lambda e: print("layers", e["layerIds"]))
 | `set_tooltip(layer, fields=True)` / `clear_popup(layer)` | Turn a hover tooltip on (or off), or drop the popup config and restore the default popup. |
 | `set_layer_metadata(layer, merge=False, title=, abstract=, keywords=, license=, attribution=, contact=, lineage=, temporal_extent=, links=)` / `clear_layer_metadata(layer)` | Describe a layer for catalogs (the app's Metadata dialog, its STAC Item export and GeoParquet export metadata). Emails, dates (ISO 8601) and link URLs are validated. `Layer.descriptive_metadata` reads it back. |
 | `set_layer_filter(layer, expression)` | Hide a layer's features that do not match a boolean MapLibre expression, e.g. `[">=", ["get", "pop"], 100000]` (the filter Select by Expression → Filter layer saves). `None` clears it. |
+| `add_quick_filter(layer, field, kind, ...)` / `set_quick_filters(layer, filters)` / `remove_quick_filter(layer, filter_ref)` / `list_quick_filters(layer)` | Author, replace, remove, or inspect per-layer interactive `quickFilters` controls (`categorical`, `range`, `date`, `text`). |
+| `set_layer_derivation(layer, kind=None, ...)` | Attach, update, or clear a reactive `layer.derivation` spec (`vector-tool`, `sql-query`, `model-graph`). |
+| `classify_bivariate_layer(layer, x_field, y_field, grid_size=3, method="quantile", palette="stevens-pink-blue", ...)` | Symbolize an inlined GeoJSON layer as a 3x3 or 4x4 bivariate choropleth using a MapLibre `case` expression and persist bivariate legend metadata. |
 | `set_floor_picker(layer, field="level", level=None, mode=None)` | Link a multi-floor layer to the app's on-map [floor picker](user-guide/styling.md#floor-picker) and choose the floor shown (`"0"`, `-1`), with `mode="only"` (the default) or `"below"` for that floor and the ones under it. `level=None` keeps the floor already shown, and `mode="all"` shows every floor. The floor's values are resolved from the layer's inline GeoJSON; without it the app resolves them once it loads the layer's features, and tile-backed layers are not narrowed. Reads OpenStreetMap `level` values such as `"0;1"`. The floor is shared by every linked layer; `field=None` unlinks. |
 | `set_labels(layer, field=None, expression=None, enabled=None, **options)` | Label features from a property or a text expression. Options: `placement`, `size`, `color`, `halo_color`, `halo_width`, `min_zoom`, `max_zoom`, `allow_overlap`, `anchor`, `offset_x`, `offset_y`, `rotation`, `max_width`, `transform`, `number_format`, `number_decimals`, `number_locale`, `dedupe`, and the data-defined `size_expression`, `color_expression`, `opacity_expression`, `visibility_expression`, `priority_expression`. Settings left out keep their values. |
 | `set_plugin_state(plugin_id, state=None, position=, activate=True, allow_unknown=False, clear=False)` | Store a plugin's saved project state (the blob it restores on open) for a built-in id in `geolibre.project.PLUGIN_STATE_IDS`, or an external plugin's id with `allow_unknown=True`. `state` must be plain JSON; omit it to change only `position`/`activate`. `clear=True` removes the stored state and leaves activation alone. |
@@ -658,11 +664,11 @@ data.
 
 ## How it works
 
-The wheel bundles the GeoLibre web build. At import time the package starts a
-small localhost static server that serves the bundled app; the widget renders
-that app in an iframe and exchanges the project over `window.postMessage`.
-Adding data from Python rewrites the synced project and pushes it into the app;
-UI edits flow back the same way.
+The wheel bundles the GeoLibre web build. On first `Map()` or `DashMap()`
+construction the package lazily starts a small localhost static server that
+serves the bundled app; the widget renders that app in an iframe and exchanges
+the project over `window.postMessage`. Adding data from Python rewrites the
+synced project and pushes it into the app; UI edits flow back the same way.
 
 <!-- markdownlint-disable MD046 -->
 

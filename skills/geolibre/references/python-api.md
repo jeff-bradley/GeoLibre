@@ -40,7 +40,7 @@ sharing.
 ```python
 m.add_geojson(data, name="GeoJSON", **style)          # URL, path, or a dict
 m.add_sql_query_layer(data, sql, name="SQL query", **style)  # result snapshot; SQL runs on app Refresh
-m.add_zarr(url, variable, icechunk_branch="main", selector={"time": 0})  # public HTTP(S) Icechunk; omit branch for plain Zarr
+m.add_zarr(url, variable, icechunk_branch="main", selector={"time": {"selected": 0, "type": "index"}})  # public HTTP(S) Icechunk; omit branch for plain Zarr
 m.add_gdf(gdf, name="GeoDataFrame", column=None)      # GeoPandas
 m.add_data(data, column=None, name="Data")            # dispatches on the format
 m.add_vector(data, name="Vector", render_mode="geojson", data_format=None)
@@ -303,6 +303,10 @@ These write the project, so they work headless too:
 ```python
 m.set_labels("Cities", "name", size=14, halo_width=2, anchor="top")
 m.set_layer_filter("Cities", [">=", ["get", "pop"], 100000])   # None clears
+m.add_quick_filter("Cities", "state", "categorical", values=["TN"])
+m.set_layer_derivation("Buffers", "vector-tool", tool_id="buffer",
+                       parameters={"layer": "Cities", "distance": 5})
+m.classify_bivariate_layer("Counties", "income", "edu", grid_size=3)
 m.set_floor_picker("Rooms", "level", "0", mode="below")  # on-map floor picker
 m.set_plugin_state("maplibre-gl-graticule", {...})  # a plugin's own saved state
 
@@ -381,3 +385,47 @@ pane, primary first. Existing pane IDs, cameras, and visibility overrides surviv
 layout resizing. Save the project normally to preserve `primaryRenderer` and
 each secondary pane's `viewKind`. `DashMap(renderer="cesium")` selects the same
 initial renderer; Dash callbacks can update these fields through `project`.
+
+## Dash component (`DashMap`)
+
+`from geolibre import DashMap` embeds GeoLibre in Plotly Dash layouts with
+parity for map chrome toggles (`toolbar`, `layer_panel`, `style_panel`,
+`status_bar`, plus `GEOLIBRE_*` environment defaults) and live read-only
+callback event inputs (`clickData`, `selectionData`, and `viewData`, updated
+when the map camera settles with `center`, `zoom`, `bearing`, `pitch`, and
+`bounds`).
+
+```python
+from geolibre import DashMap
+
+dm = DashMap(
+    center=(-119.0, 39.8),
+    zoom=12,
+    basemap="dark",
+    layout="embed",
+    theme="dark",
+    toolbar=False,
+    layer_panel=True,
+    style_panel=False,
+    status_bar=False,
+)
+```
+
+## Headless CLI
+
+The `geolibre` command runs CI/CD map pipelines without a browser:
+
+```bash
+geolibre validate project.geolibre.json --strict
+geolibre run project.geolibre.json -o output.geolibre.json --param min_score=80
+geolibre render project.geolibre.json -o map.png --width 1200 --height 800
+geolibre export-html project.geolibre.json -o map.html --title "Demo" --theme dark --no-toolbar
+geolibre convert data.csv data.geojson --lon-field lng --lat-field lat
+geolibre diff before.geolibre.json after.geolibre.json --image-before before.png \
+  --image-after after.png --tolerance 0.01 --channel-threshold 2 --json
+```
+
+`geolibre run` executes both linear `steps` pipelines and directed
+`ProcessingModelGraph` DAGs (`nodes` and `edges`, including branching and
+diamond topologies) in topological order with `$param:<name>` binding
+substitution, cycle detection, and multi-output layer materialization.

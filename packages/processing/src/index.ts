@@ -62,6 +62,7 @@ export {
   disposeVectorToolWorker,
   VECTOR_TOOL_WORKER_IDLE_MS,
   WORKER_VECTOR_TOOL_IDS,
+  type RunAlgorithmOptions,
 } from "./vector-tool-runner";
 export {
   NETWORK_TOOLS,
@@ -104,6 +105,16 @@ export {
   installWasmNetworkEngine,
   type RoutingWasmModule,
 } from "./local-network-wasm";
+export {
+  resolveLayerVectorSource,
+  geoArrowFeatureCoord,
+  geoArrowFeatureCoords,
+  geoArrowPolygonBBoxes,
+  geoArrowSubsetBBox,
+  scanGeoArrowFields,
+  type GeoArrowPolygonIndex,
+  type LayerVectorSource,
+} from "./geoarrow-input";
 export {
   STATISTICS_TOOLS,
   getStatisticsTool,
@@ -319,8 +330,11 @@ export {
 } from "./raster-warp";
 export {
   CLIENT_RASTER_TOOL_IDS,
+  DEFAULT_RASTER_STRIP_ROWS,
+  STRIP_STREAMABLE_RASTER_TOOLS,
   TERRAIN_NODATA,
   supportsClientRaster,
+  supportsStripStreamedRaster,
   readRasterData,
   estimateRasterDataBytes,
   MAX_CLIENT_RASTER_BYTES,
@@ -329,6 +343,7 @@ export {
   writeRasterBands,
   runRasterToolClient,
   runRasterToolClientAsync,
+  runRasterToolStripStreamed,
   rasterToolTakesVectorInput,
   hillshade,
   slope,
@@ -344,6 +359,7 @@ export {
   type ClientToolResult,
   type ClientToolProgress,
   type ClientToolRunOptions,
+  type StripStreamedRasterOptions,
   type HillshadeParams,
   type SlopeParams,
   type ClipExtentParams,
@@ -352,7 +368,11 @@ export {
   type FocalParams,
   type FocalStatistic,
 } from "./raster-client";
-export { runRasterToolInBackground, type RasterToolBackgroundOptions } from "./raster-tool-runner";
+export {
+  runRasterToolFromBytesInBackground,
+  runRasterToolInBackground,
+  type RasterToolBackgroundOptions,
+} from "./raster-tool-runner";
 export {
   LOCAL_SIDECAR_URL,
   checkSidecarHealth,
@@ -544,6 +564,20 @@ export {
   isTiff,
 } from "./wasm-client";
 export {
+  MAX_WASM_RASTER_INPUT_BYTES,
+  MAX_WASM_BINARY_INPUT_BYTES,
+  MAX_WASM_RASTER_SAMPLES,
+  WasmInputTooLargeError,
+  inspectTiffDimensions,
+  readBoundedResponseBytes,
+  validateWasmBinaryInput,
+  wasmByteLimitError,
+  wasmByteLimitForKind,
+  wasmSampleLimitError,
+  type TiffDimensions,
+  type WasmBinaryInputKind,
+} from "./wasm-input-limits";
+export {
   initCogWasm,
   readGeoTiffInfo,
   isTiledGeoTiff,
@@ -594,7 +628,7 @@ export {
   type SegmentMask,
   type SegmentEverythingOptions,
 } from "./segment-everything";
-export { isOrtAvailable } from "./ort";
+export { isOrtAvailable, loadOrt } from "./ort";
 export {
   extractCogSubset,
   extractWmsSubset,
@@ -603,6 +637,13 @@ export {
   type ExtractWmsSubsetOptions,
   type ExtractXyzTileSubsetOptions,
 } from "./raster-subset";
+
+export {
+  StaticRTree,
+  UnitSphereKdTree,
+  centralAngleToChordSq,
+  chordSqToCentralAngle,
+} from "./spatial-index";
 
 export {
   assembleTerrainDem,

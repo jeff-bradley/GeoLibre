@@ -10,8 +10,15 @@ import difference from "@turf/difference";
 import union from "@turf/union";
 import bbox from "@turf/bbox";
 import { featureCollection } from "@turf/helpers";
-import type { Feature, FeatureCollection, GeoJsonProperties, Polygon, MultiPolygon } from "geojson";
-import { horizontalBbox } from "@geolibre/core/worker-safe";
+import type {
+  Feature,
+  FeatureCollection,
+  GeoJsonProperties,
+  Geometry,
+  Polygon,
+  MultiPolygon,
+} from "geojson";
+import { getGeoArrowFeatureProperties, horizontalBbox } from "@geolibre/core/worker-safe";
 import type { ProcessingAlgorithm } from "./types";
 import {
   prepareAntimeridianInput,
@@ -20,75 +27,97 @@ import {
 } from "./antimeridian-buffer";
 import { bufferGeometryEllipsoidalRaw } from "./ellipsoidal-buffer";
 import {
+  geoArrowPolygonBBoxes,
+  geoArrowPolygonPropertyKeys,
+  getGeoArrowPolygonFeature,
+  type LayerVectorSource,
+} from "./geoarrow-input";
+import {
   MAX_CLIENT_PAIRS,
+  createFeatureProgressReporter,
   requireFeatures,
+  requireVectorSource,
   numberParam,
   polygonFeatures,
-  mergePolygons,
+  mergePolygonsFromSource,
   booleanParam,
   hasPositions,
   overlay,
   overlayFieldOutputNames,
   propertyKeys,
-  bboxesOverlap,
+  stableStringify,
   METERS_PER_LINEAR_UNIT,
   type LinearUnit,
 } from "./vector-tools-common";
 
-/** Split Polygon/MultiPolygon features into single-part Polygon features. */
+/** True when a geometry is non-null and holds at least one coordinate position. */
+function geometryHasPositions(geometry: Geometry | null | undefined): boolean {
+  if (!geometry) return false;
+  if (geometry.type === "GeometryCollection") {
+    return geometry.geometries.some(geometryHasPositions);
+  }
+  if (
+    geometry.type !== "Point" &&
+    geometry.type !== "MultiPoint" &&
+    geometry.type !== "LineString" &&
+    geometry.type !== "MultiLineString" &&
+    geometry.type !== "Polygon" &&
+    geometry.type !== "MultiPolygon"
+  ) {
+    // Let unknown geometry types reach Turf so invalid geometry types still throw.
+    return true;
+  }
+  return hasPositions(geometry.coordinates);
+}
+
+/** Split Polygon/MultiPolygon features into non-empty single-part Polygon features. */
 function explodeToPolygons(features: Feature[]): Feature<Polygon>[] {
   const result: Feature<Polygon>[] = [];
   for (const feature of features) {
     const geometry = feature.geometry;
     if (geometry?.type === "Polygon") {
-      result.push(feature as Feature<Polygon>);
+      if (hasPositions(geometry.coordinates)) {
+        result.push(feature as Feature<Polygon>);
+      }
     } else if (geometry?.type === "MultiPolygon") {
       for (const coordinates of geometry.coordinates) {
-        result.push({
-          type: "Feature",
-          properties: feature.properties ?? {},
-          geometry: { type: "Polygon", coordinates },
-        });
+        if (hasPositions(coordinates)) {
+          result.push({
+            type: "Feature",
+            properties: feature.properties ?? {},
+            geometry: { type: "Polygon", coordinates },
+          });
+        }
       }
     }
   }
   return result;
 }
 
-/** Reassemble Turf dissolve parts into one Polygon/MultiPolygon per group. */
-function collectDissolveParts(
+/** Reassemble Turf dissolve parts for one group into a single Polygon or MultiPolygon. */
+function collectDissolveGroup(
   dissolved: FeatureCollection<Polygon>,
-  field?: string,
-  originalProperties?: ReadonlyMap<string, GeoJsonProperties>,
-): FeatureCollection<Polygon | MultiPolygon> {
-  const groups = new Map<string, Feature<Polygon>[]>();
-  for (const feature of dissolved.features) {
-    const key = field ? String(feature.properties?.[field]) : "";
-    const group = groups.get(key);
-    if (group) group.push(feature);
-    else groups.set(key, [feature]);
+  originalProperties?: GeoJsonProperties,
+): Feature<Polygon | MultiPolygon> | null {
+  const parts = dissolved.features.filter((part) => hasPositions(part.geometry?.coordinates));
+  if (parts.length === 0) return null;
+  // Mirror GeoPandas' `dissolve` (aggfunc="first"): every merged feature keeps
+  // the first source feature's whole attribute set, so the dissolve field keeps
+  // its original type and the other attributes survive the merge, whether or
+  // not the group happened to stay connected.
+  const source = originalProperties ?? parts[0].properties;
+  const properties: GeoJsonProperties = source ? { ...source } : {};
+  if (parts.length === 1) {
+    return { ...parts[0], properties };
   }
-
-  const features: Feature<Polygon | MultiPolygon>[] = [...groups.entries()].map(([key, parts]) => {
-    // Mirror GeoPandas' `dissolve` (aggfunc="first"): every merged feature keeps
-    // the first source feature's whole attribute set, so the dissolve field keeps
-    // its original type and the other attributes survive the merge — whether or
-    // not the group happened to stay connected.
-    const source = originalProperties?.get(key) ?? parts[0].properties;
-    const properties: GeoJsonProperties = source ? { ...source } : {};
-    if (parts.length === 1) {
-      return { ...parts[0], properties };
-    }
-    return {
-      type: "Feature" as const,
-      properties,
-      geometry: {
-        type: "MultiPolygon" as const,
-        coordinates: parts.map((part) => part.geometry.coordinates),
-      },
-    };
-  });
-  return featureCollection(features);
+  return {
+    type: "Feature",
+    properties,
+    geometry: {
+      type: "MultiPolygon",
+      coordinates: parts.map((part) => part.geometry.coordinates),
+    },
+  };
 }
 
 /** Which side of a feature's boundary {@link bufferTool} keeps. */
@@ -331,12 +360,15 @@ export const bufferTool: ProcessingAlgorithm = {
     const features: Feature[] = [];
     let dropped = 0;
     let failed = 0;
-    for (const feature of fc.features) {
+    const progress = createFeatureProgressReporter(ctx, fc.features.length, "Buffer");
+    for (let idx = 0; idx < fc.features.length; idx += 1) {
+      const feature = fc.features[idx];
       // A null-geometry feature counts as dropped, not skipped in silence: the
       // Python engine loads it into the GeoDataFrame and its `isna()` filter
       // reports it, so counting it here keeps the two engines' totals equal.
       if (!feature?.geometry) {
         dropped += 1;
+        progress.report(idx + 1);
         continue;
       }
       let buffered: Feature | null = null;
@@ -349,11 +381,14 @@ export const bufferTool: ProcessingAlgorithm = {
         // away, it could not be buffered at all) rather than let it abort the
         // whole batch and discard every feature already buffered.
         failed += 1;
+        progress.report(idx + 1);
         continue;
       }
       if (buffered) features.push(buffered);
       else dropped += 1;
+      progress.report(idx + 1);
     }
+    progress.finish();
     // Dissolve before logging anything: the Python engine returns its messages
     // only on success, so a failed dissolve must not leave a "Buffered N" line
     // behind on the client either.
@@ -401,9 +436,25 @@ export const centroidsTool: ProcessingAlgorithm = {
   run: (ctx) => {
     const fc = requireFeatures(ctx);
     if (!fc) return;
-    const features = fc.features
-      .filter((f) => f.geometry)
-      .map((f) => centroid(f, { properties: f.properties ?? {} }));
+    const features: Feature[] = [];
+    const progress = createFeatureProgressReporter(ctx, fc.features.length, "Centroids");
+    for (let idx = 0; idx < fc.features.length; idx += 1) {
+      const f = fc.features[idx];
+      if (!geometryHasPositions(f.geometry)) {
+        progress.report(idx + 1);
+        continue;
+      }
+      const c = centroid(f, { properties: f.properties ?? {} });
+      if (
+        c.geometry &&
+        Number.isFinite(c.geometry.coordinates[0]) &&
+        Number.isFinite(c.geometry.coordinates[1])
+      ) {
+        features.push(c);
+      }
+      progress.report(idx + 1);
+    }
+    progress.finish();
     ctx.log(`Computed ${features.length} centroid(s)`);
     ctx.addResultLayer?.("Centroids", featureCollection(features));
   },
@@ -462,17 +513,34 @@ export const dissolveTool: ProcessingAlgorithm = {
       return;
     }
     const field = (ctx.parameters.field as string)?.trim();
-    // Remember the first source feature of each group so the merged output can
-    // carry its attributes through, the way the sidecar's GeoPandas dissolve does.
-    const originalProperties = new Map<string, GeoJsonProperties>();
+    // Group polygons with stableStringify before calling Turf's dissolve so
+    // distinct JSON types/objects (e.g. 5 vs "5", {a:1} vs {a:2}) do not
+    // collide in Turf's plain-object bucket map and original attribute types
+    // are preserved from the first feature of each group.
+    const groups = new Map<string, Feature<Polygon>[]>();
     for (const polygon of polys) {
-      const key = field ? String(polygon.properties?.[field]) : "";
-      if (!originalProperties.has(key)) originalProperties.set(key, polygon.properties);
+      const rawValue = field ? polygon.properties?.[field] : undefined;
+      // Keep missing properties (`undefined`) separate from explicit `null`
+      // (`stableStringify(undefined)` returns `"null"`). Bare `"undefined"`
+      // cannot collide with any `stableStringify` output because strings are
+      // JSON-quoted (`"\"undefined\""`).
+      const key = field ? (rawValue === undefined ? "undefined" : stableStringify(rawValue)) : "";
+      const group = groups.get(key);
+      if (group) group.push(polygon);
+      else groups.set(key, [polygon]);
     }
-    const dissolvedParts = dissolve(featureCollection(polys), {
-      propertyName: field || undefined,
-    });
-    const dissolved = collectDissolveParts(dissolvedParts, field || undefined, originalProperties);
+    const dissolvedFeatures: Feature<Polygon | MultiPolygon>[] = [];
+    const progress = createFeatureProgressReporter(ctx, groups.size, "Dissolve");
+    let groupIdx = 0;
+    for (const groupPolys of groups.values()) {
+      const dissolvedParts = dissolve(featureCollection(groupPolys));
+      const merged = collectDissolveGroup(dissolvedParts, groupPolys[0].properties);
+      if (merged) dissolvedFeatures.push(merged);
+      groupIdx += 1;
+      progress.report(groupIdx);
+    }
+    progress.finish();
+    const dissolved = featureCollection(dissolvedFeatures);
     ctx.log(`Dissolved ${polys.length} polygon(s) into ${dissolved.features.length} feature(s)`);
     ctx.addResultLayer?.("Dissolve", dissolved);
   },
@@ -488,7 +556,17 @@ export const boundingBoxTool: ProcessingAlgorithm = {
   run: (ctx) => {
     const fc = requireFeatures(ctx);
     if (!fc) return;
-    const box = envelope(fc);
+    const validFeatures = fc.features.filter((f) => geometryHasPositions(f.geometry));
+    if (!validFeatures.length) {
+      ctx.log("Error: input layer contains no valid geometry to compute a bounding box");
+      return;
+    }
+    const box = envelope(featureCollection(validFeatures));
+    const coords = box.geometry?.coordinates?.[0];
+    if (!coords || coords.some((pos) => !Number.isFinite(pos[0]) || !Number.isFinite(pos[1]))) {
+      ctx.log("Error: input layer contains no valid geometry to compute a bounding box");
+      return;
+    }
     ctx.log("Computed bounding box");
     ctx.addResultLayer?.("Bounding box", featureCollection([box]));
   },
@@ -520,9 +598,38 @@ export const simplifyTool: ProcessingAlgorithm = {
   run: (ctx) => {
     const fc = requireFeatures(ctx);
     if (!fc) return;
-    const tolerance = numberParam(ctx, "tolerance", 0.01);
-    const highQuality = Boolean(ctx.parameters.highQuality);
-    const simplified = simplify(fc, { tolerance, highQuality, mutate: false });
+    const rawTolerance = ctx.parameters.tolerance;
+    const toleranceType = typeof rawTolerance;
+    const badToleranceType = toleranceType !== "number" && toleranceType !== "string";
+    const badToleranceString =
+      typeof rawTolerance === "string" && rawTolerance !== "" && !DECIMAL_NUMBER.test(rawTolerance);
+    if (
+      rawTolerance != null &&
+      (badToleranceType || badToleranceString || !Number.isFinite(Number(rawTolerance)))
+    ) {
+      ctx.log("Error: simplify tolerance must be a finite, non-negative number");
+      return;
+    }
+    const tolerance = rawTolerance === "" ? 0.01 : numberParam(ctx, "tolerance", 0.01);
+    if (tolerance < 0) {
+      ctx.log("Error: simplify tolerance must be >= 0");
+      return;
+    }
+    const highQuality = booleanParam(ctx.parameters.highQuality);
+    if (highQuality === null) {
+      ctx.log("Error: simplify highQuality must be true or false");
+      return;
+    }
+    const validFeatures = fc.features.filter((f) => geometryHasPositions(f.geometry));
+    if (!validFeatures.length) {
+      ctx.log("Error: input layer contains no valid geometry to simplify");
+      return;
+    }
+    const simplified = simplify(featureCollection(validFeatures), {
+      tolerance,
+      highQuality,
+      mutate: false,
+    });
     ctx.log(`Simplified ${simplified.features.length} feature(s) (tolerance ${tolerance})`);
     ctx.addResultLayer?.("Simplify", simplified);
   },
@@ -557,8 +664,64 @@ export const clipTool: ProcessingAlgorithm = {
       (a, b) => intersect(featureCollection([a, b])) as Feature<Polygon | MultiPolygon> | null,
       "Clip",
       true,
+      { skipDisjointBBox: true },
     ),
 };
+
+interface IntersectionPolygonAdapter {
+  readonly count: number;
+  readonly bboxes: Float64Array;
+  readonly keys: string[];
+  getGeometryFeature: (index: number) => Feature<Polygon | MultiPolygon> | null;
+  getProperties: (index: number) => GeoJsonProperties;
+}
+
+function buildIntersectionAdapter(source: LayerVectorSource): IntersectionPolygonAdapter {
+  if (source.geoarrow) {
+    const batch = source.geoarrow;
+    const { count, indices, bboxes } = geoArrowPolygonBBoxes(batch);
+    const cache = new Array<Feature<Polygon | MultiPolygon> | null | undefined>(count);
+    return {
+      count,
+      bboxes,
+      keys: geoArrowPolygonPropertyKeys(batch, indices),
+      getGeometryFeature: (k) => {
+        let cached = cache[k];
+        if (cached === undefined) {
+          cached = getGeoArrowPolygonFeature(batch, indices[k], false);
+          cache[k] = cached;
+        }
+        return cached;
+      },
+      getProperties: (k) => getGeoArrowFeatureProperties(batch, indices[k]),
+    };
+  }
+  const polys = polygonFeatures(source.geojson!);
+  const count = polys.length;
+  const bboxes = new Float64Array(count * 4);
+  for (let i = 0; i < count; i += 1) {
+    const box = horizontalBbox(bbox(polys[i], { recompute: true }));
+    const base = i * 4;
+    if (box) {
+      bboxes[base] = box[0];
+      bboxes[base + 1] = box[1];
+      bboxes[base + 2] = box[2];
+      bboxes[base + 3] = box[3];
+    } else {
+      bboxes[base] = Number.NaN;
+      bboxes[base + 1] = Number.NaN;
+      bboxes[base + 2] = Number.NaN;
+      bboxes[base + 3] = Number.NaN;
+    }
+  }
+  return {
+    count,
+    bboxes,
+    keys: propertyKeys(polys),
+    getGeometryFeature: (k) => polys[k],
+    getProperties: (k) => polys[k].properties,
+  };
+}
 
 export const intersectionTool: ProcessingAlgorithm = {
   id: "intersection",
@@ -583,18 +746,18 @@ export const intersectionTool: ProcessingAlgorithm = {
     },
   ],
   run: (ctx) => {
-    const input = requireFeatures(ctx, "layer");
-    const overlayFc = requireFeatures(ctx, "overlay");
-    if (!input || !overlayFc) return;
-    const inputPolys = polygonFeatures(input);
-    const overlayPolys = polygonFeatures(overlayFc);
-    if (!inputPolys.length || !overlayPolys.length) {
+    const input = requireVectorSource(ctx, "layer");
+    const overlaySource = requireVectorSource(ctx, "overlay");
+    if (!input || !overlaySource) return;
+    const inputAdapter = buildIntersectionAdapter(input);
+    const overlayAdapter = buildIntersectionAdapter(overlaySource);
+    if (!inputAdapter.count || !overlayAdapter.count) {
       ctx.log("Error: both layers must contain polygon features");
       return;
     }
-    // This pairwise loop runs on the main thread; cap it so very large layers
-    // cannot freeze the browser tab. Use the sidecar engine for bigger jobs.
-    const pairs = inputPolys.length * overlayPolys.length;
+    // Cap pairwise comparisons so very large layers cannot freeze the tab or
+    // starve the worker. Use the sidecar engine for bigger jobs.
+    const pairs = inputAdapter.count * overlayAdapter.count;
     if (pairs > MAX_CLIENT_PAIRS) {
       ctx.log(
         `Error: intersection needs ${pairs} comparisons (limit ${MAX_CLIENT_PAIRS}); use the Sidecar engine for large layers`,
@@ -607,19 +770,36 @@ export const intersectionTool: ProcessingAlgorithm = {
     // the sidecar's gpd.overlay(how="intersection"). Pre-filter pairs by bbox
     // and rename case-insensitively colliding overlay columns so input fields
     // are not clobbered or duplicated.
-    const inputBoxes = inputPolys.map((f) => horizontalBbox(bbox(f, { recompute: true })));
-    const overlayBoxes = overlayPolys.map((f) => horizontalBbox(bbox(f, { recompute: true })));
-    const overlayOutputNames = overlayFieldOutputNames(
-      propertyKeys(inputPolys),
-      propertyKeys(overlayPolys),
-    );
+    const overlayOutputNames = overlayFieldOutputNames(inputAdapter.keys, overlayAdapter.keys);
+    const inputBoxes = inputAdapter.bboxes;
+    const overlayBoxes = overlayAdapter.bboxes;
     const results: Feature[] = [];
-    for (let i = 0; i < inputPolys.length; i += 1) {
-      const a = inputPolys[i];
-      const boxA = inputBoxes[i];
-      for (let j = 0; j < overlayPolys.length; j += 1) {
-        if (!bboxesOverlap(boxA, overlayBoxes[j])) continue;
-        const b = overlayPolys[j];
+    const progress = createFeatureProgressReporter(ctx, inputAdapter.count, "Intersection");
+    for (let i = 0; i < inputAdapter.count; i += 1) {
+      const aBase = i * 4;
+      const aMinX = inputBoxes[aBase];
+      const aMinY = inputBoxes[aBase + 1];
+      const aMaxX = inputBoxes[aBase + 2];
+      const aMaxY = inputBoxes[aBase + 3];
+      if (!Number.isFinite(aMinX)) {
+        progress.report(i + 1);
+        continue;
+      }
+      for (let j = 0; j < overlayAdapter.count; j += 1) {
+        const bBase = j * 4;
+        const bMinX = overlayBoxes[bBase];
+        if (
+          !Number.isFinite(bMinX) ||
+          aMinX > overlayBoxes[bBase + 2] ||
+          bMinX > aMaxX ||
+          aMinY > overlayBoxes[bBase + 3] ||
+          overlayBoxes[bBase + 1] > aMaxY
+        ) {
+          continue;
+        }
+        const a = inputAdapter.getGeometryFeature(i);
+        const b = overlayAdapter.getGeometryFeature(j);
+        if (!a || !b) continue;
         let piece: Feature<Polygon | MultiPolygon> | null = null;
         try {
           piece = intersect(featureCollection([a, b])) as Feature<Polygon | MultiPolygon> | null;
@@ -628,13 +808,15 @@ export const intersectionTool: ProcessingAlgorithm = {
         }
         if (piece?.geometry) {
           const mergedProps: Record<string, unknown> = Object.create(null);
-          if (a.properties) {
-            for (const [key, value] of Object.entries(a.properties)) {
+          const aProps = inputAdapter.getProperties(i);
+          if (aProps) {
+            for (const [key, value] of Object.entries(aProps)) {
               mergedProps[key] = value;
             }
           }
-          if (b.properties) {
-            for (const [key, value] of Object.entries(b.properties)) {
+          const bProps = overlayAdapter.getProperties(j);
+          if (bProps) {
+            for (const [key, value] of Object.entries(bProps)) {
               mergedProps[overlayOutputNames.get(key) ?? key] = value;
             }
           }
@@ -642,7 +824,9 @@ export const intersectionTool: ProcessingAlgorithm = {
           results.push(piece);
         }
       }
+      progress.report(i + 1);
     }
+    progress.finish();
     ctx.log(`Intersection: produced ${results.length} feature(s)`);
     ctx.addResultLayer?.("Intersection", featureCollection(results));
   },
@@ -702,11 +886,11 @@ export const unionTool: ProcessingAlgorithm = {
     },
   ],
   run: (ctx) => {
-    const input = requireFeatures(ctx, "layer");
-    const overlayFc = requireFeatures(ctx, "overlay");
-    if (!input || !overlayFc) return;
-    const a = mergePolygons(input);
-    const b = mergePolygons(overlayFc);
+    const input = requireVectorSource(ctx, "layer");
+    const overlaySource = requireVectorSource(ctx, "overlay");
+    if (!input || !overlaySource) return;
+    const a = mergePolygonsFromSource(input);
+    const b = mergePolygonsFromSource(overlaySource);
     if (!a || !b) {
       ctx.log("Error: both layers must contain polygon features");
       return;

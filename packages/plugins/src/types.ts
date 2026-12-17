@@ -6,6 +6,7 @@ import type {
   GeoLibreProject,
   LayerStyle,
   MapRendererKind,
+  ZarrLayerSelector,
 } from "@geolibre/core";
 import type {
   QueryGeometry as ZarrQueryGeometry,
@@ -477,8 +478,11 @@ export interface GeoLibreZarrLayerOptions {
    * the renderer guesses which array of a store to draw.
    */
   variable: string;
-  /** Dimension selector for the non-spatial dims, e.g. `{ time: 0 }`. */
-  selector?: Record<string, number | string>;
+  /**
+   * Slice of each non-spatial dimension: `{ time: { selected: 0, type: "index" } }`
+   * by array position, or a coordinate value such as `{ band: "prec" }`.
+   */
+  selector?: ZarrLayerSelector;
   /** Color limits `[min, max]` mapped to the colormap. */
   clim?: [number, number];
   /**
@@ -1029,14 +1033,11 @@ export interface GeoLibreAppAPI {
   /**
    * Re-select the non-spatial dimensions of a layer added by
    * {@link addZarrLayer}, e.g. to drive a plugin's own time slider with
-   * `{ time: n }`. The renderer keeps its fetched chunks, so this is much
-   * cheaper than removing and re-adding the layer. Resolves to false when there
-   * is no live Zarr layer with that id.
+   * `{ time: { selected: n, type: "index" } }`. The renderer keeps its fetched
+   * chunks, so this is much cheaper than removing and re-adding the layer.
+   * Resolves to false when there is no live Zarr layer with that id.
    */
-  setZarrLayerSelector?: (
-    layerId: string,
-    selector: Record<string, number | string>,
-  ) => Promise<boolean>;
+  setZarrLayerSelector?: (layerId: string, selector: ZarrLayerSelector) => Promise<boolean>;
   /**
    * Read the values of a layer added by {@link addZarrLayer} under a GeoJSON
    * geometry: a `Point` for click-to-value (Identify), a `Polygon` /
@@ -1096,7 +1097,8 @@ export interface GeoLibreAppAPI {
   /**
    * The Time Slider's current position, range, granularity and play state, or
    * null while the Time Slider dock is not open. Values are plain copies; mutate
-   * the timeline with {@link setTimelineTime} and {@link setTimelinePlaying}.
+   * the timeline with {@link setTimelineTime}, {@link setTimelinePlaying},
+   * {@link setTimelineRange} and {@link setTimelineGranularity}.
    * Typed optional for forward-compatibility, so call it with optional chaining.
    */
   getTimelineState?: () => GeoLibreTimelineState | null;
@@ -1125,6 +1127,44 @@ export interface GeoLibreAppAPI {
    * forward-compatibility.
    */
   setTimelinePlaying?: (playing: boolean) => boolean;
+  /**
+   * Set the Time Slider's range, and optionally its step unit and size, for
+   * example to step sub-hour data. `granularity` defaults to a unit derived from
+   * the span ("second" below 5 minutes, "minute" below 2 hours, then "hour",
+   * "day", "month", "year"); the dock offers it if it does not yet. `interval`
+   * is a positive integer number of units per step.
+   *
+   * The range is held for your plugin: the dock does not recompute it from
+   * bound layers or time-overlay frames until you call
+   * {@link clearTimelineRange}, another plugin calls this, or your plugin
+   * deactivates; then the previous range returns and bound layers apply again.
+   * Fires {@link onTimelineChange} like any other change. Returns false,
+   * changing nothing, when the dock is not open, after deactivation, or when the
+   * request is invalid (bad date, `start` not before `end`, unknown unit,
+   * non-integer `interval`). Does not open the dock. Typed optional for
+   * forward-compatibility.
+   */
+  setTimelineRange?: (range: {
+    start: Date;
+    end: Date;
+    granularity?: "second" | "minute" | "hour" | "day" | "month" | "year";
+    interval?: number;
+  }) => boolean;
+  /**
+   * Release the range your plugin holds with {@link setTimelineRange}, restoring
+   * the range the dock had before. Returns true when there was one to release.
+   * Typed optional for forward-compatibility.
+   */
+  clearTimelineRange?: () => boolean;
+  /**
+   * Change the Time Slider's step unit ("second", "minute", "hour", "day",
+   * "month" or "year"), offering it if the dock does not yet. Like a click on
+   * the dock's own unit pills, the change is not held against later changes to
+   * bound layers (unless a range is held with {@link setTimelineRange}). Returns
+   * false when the dock is not open, after deactivation, or for an unknown unit.
+   * Does not open the dock. Typed optional for forward-compatibility.
+   */
+  setTimelineGranularity?: (granularity: GeoLibreTimelineState["granularity"]) => boolean;
   getActiveBasemap: () => string;
   /**
    * The style layer ids the active basemap contributes, in paint order.
@@ -1356,8 +1396,18 @@ export interface GeoLibreAppAPI {
    * Move existing layers into a Layers-panel group (or out of one, with a null
    * group id). Lets a plugin append to a group it created earlier instead of
    * creating a second group with the same name. No-op if the group is gone.
+   *
+   * With `beforeLayerId`, the layers are placed directly beneath that layer, as
+   * dragging them there in the Layers panel does; the layer list (see
+   * {@link getLayers}) runs from the bottom of the map up, so naming its first
+   * id puts them below every other layer. Because every group stays a single
+   * contiguous block, placement beneath an anchor inside another group is only
+   * preserved when `beforeLayerId` is that group's bottom-most member; naming a
+   * higher member in another group lets group contiguity pull the moved layers
+   * above it. An omitted, empty, or unknown `beforeLayerId` places the layers
+   * at the end of the group (or the top of the map with a null group id).
    */
-  moveLayersToGroup?: (layerIds: string[], groupId: string | null) => void;
+  moveLayersToGroup?: (layerIds: string[], groupId: string | null, beforeLayerId?: string) => void;
   /**
    * Nest a Layers-panel group inside another one, or lift it back to the panel
    * root with a null parent id. The group-of-groups counterpart of
@@ -1820,13 +1870,23 @@ export interface GeoLibreAppAPI {
    * callback is accepted only when its `state` matches. The plugin keeps its
    * PKCE verifier and exchanges the code itself. On the web, call it from a
    * click handler before any `await`, or the browser blocks the popup.
+   *
+   * `options.issuer` is the provider's issuer identifier, an absolute `https:`
+   * or `http:` URL (RFC 9207), for example the issuer a Keycloak realm
+   * publishes. When given, the callback must carry an `iss` parameter that
+   * equals it exactly; a missing or different `iss` rejects with
+   * `invalid-callback`. Providers that always send `iss` (Keycloak 23 and later)
+   * need it. When omitted, a callback that carries any `iss` is refused.
+   * `options.timeoutMs` is how long the user has to finish (default five
+   * minutes).
+   *
    * Rejects with an error whose `reason` is a {@link GeoLibreOAuthFailure}.
    * Typed optional for forward-compatibility with host variants, so call it
    * with optional chaining.
    */
   authorizeInPopup?: (
     authorizationUrl: string,
-    options?: { timeoutMs?: number },
+    options?: { timeoutMs?: number; issuer?: string },
   ) => Promise<string>;
   /**
    * Register a plugin-owned top-level toolbar menu shown in the GeoLibre banner
@@ -2320,10 +2380,11 @@ export interface GeoLibreExternalPluginManifest {
   description?: string;
   style?: string;
   /**
-   * Execution runtime isolation mode. `"worker"` runs the plugin inside an
-   * isolated Web Worker and `"iframe"` runs it inside a `<iframe sandbox="allow-scripts">`
-   * with strict CSP and declarative UI messaging instead of host-context `blob:`
-   * script execution. Defaults to `"host"` for legacy manifests.
+   * Execution runtime isolation mode. `"worker"` runs the plugin off the main
+   * thread inside an opaque-origin Web Worker bridged via `MessageChannel`
+   * (default when `permissions` are declared), `"iframe"` runs it inside a
+   * `<iframe sandbox="allow-scripts">` with strict CSP and declarative UI
+   * messaging, and `"host"` runs legacy manifests directly in the host context.
    */
   runtime?: GeoLibrePluginRuntimeMode;
   /**

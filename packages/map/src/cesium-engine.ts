@@ -1,4 +1,6 @@
 import { SEARCH_HIGHLIGHT_COLOR } from "./map-engine";
+import { ORIENTATION_RESET_MS, type OrientationTarget } from "./orientation-reset";
+import { notifyMapDisplayCrsChange } from "./active-map-crs";
 import {
   shortestLongitudeExtent,
   useAppStore,
@@ -133,11 +135,8 @@ function clampZoom(value: number, fallback: number): number {
  */
 /** MapLibre's `easeTo` default (500 ms), which backs `zoomIn`/`zoomOut`/`easeToView`. */
 const EASE_SECONDS = 0.5;
-/**
- * MapLibre's `resetNorth`/`resetNorthPitch` animate over 1 s, and
- * `MapController.resetPitch` sets 1000 ms explicitly to match its siblings.
- */
-const RESET_SECONDS = 1;
+/** The orientation resets, at the length every engine shares. */
+const RESET_SECONDS = ORIENTATION_RESET_MS / 1000;
 /** `MapController.flyTo` and `MapController.fitBounds` both use 800 ms. */
 const FLY_SECONDS = 0.8;
 /** Cursor aperture for tiny/moving Cesium primitives, in CSS pixels. */
@@ -356,6 +355,12 @@ export class CesiumEngine implements MapEngine {
    * correction (see {@link adoptLandedFlight}).
    */
   private flightPending = false;
+  /**
+   * The angles an orientation reset still in flight is returning to 0. A new
+   * flight holds every angle it is not given where the interrupted one left it,
+   * so a reset pressed during another finishes both (#4137).
+   */
+  private runningReset: OrientationTarget | null = null;
   /** Invalidates a story arrival callback when playback is paused or replaced. */
   private storyCameraToken = 0;
 
@@ -521,6 +526,7 @@ export class CesiumEngine implements MapEngine {
     // This placement is ours, so the terrain correction may adjust it.
     this.placementSuperseded = false;
     this.flightPending = false;
+    this.runningReset = null;
     this.lastGroundHeight = groundHeightAt(this.Cesium, viewer, view.center[0], view.center[1]);
     applyMapViewToCamera(this.Cesium, viewer, view);
     return new Promise((resolve) => {
@@ -623,15 +629,26 @@ export class CesiumEngine implements MapEngine {
   }
 
   resetNorth(): void {
-    this.animateTo({ ...this.readView(), bearing: 0 }, RESET_SECONDS);
+    this.resetOrientation({ bearing: 0 });
   }
 
   resetNorthPitch(): void {
-    this.animateTo({ ...this.readView(), bearing: 0, pitch: 0 }, RESET_SECONDS);
+    this.resetOrientation({ bearing: 0, pitch: 0 });
   }
 
   resetPitch(): void {
-    this.animateTo({ ...this.readView(), pitch: 0 }, RESET_SECONDS);
+    this.resetOrientation({ pitch: 0 });
+  }
+
+  private resetOrientation(target: OrientationTarget): void {
+    const merged: OrientationTarget = { ...this.runningReset, ...target };
+    // A flight with nowhere to go completes inside `animateTo`.
+    let landed = false;
+    this.animateTo({ ...this.readView(), ...merged }, RESET_SECONDS, () => {
+      landed = true;
+      this.runningReset = null;
+    });
+    if (!landed) this.runningReset = merged;
   }
 
   fitBounds(bounds: [number, number, number, number]): void {
@@ -722,11 +739,17 @@ export class CesiumEngine implements MapEngine {
       // Any settled non-2D mode (3D or Columbus view) morphs to 2D.
       if (viewer.scene.mode === this.Cesium.SceneMode.SCENE2D) return;
       if (typeof scene.morphTo2D === "function") scene.morphTo2D(0);
-      else viewer.scene.mode = this.Cesium.SceneMode.SCENE2D;
+      else {
+        viewer.scene.mode = this.Cesium.SceneMode.SCENE2D;
+        notifyMapDisplayCrsChange();
+      }
     } else if (projection === "globe") {
       if (viewer.scene.mode === this.Cesium.SceneMode.SCENE3D) return;
       if (typeof scene.morphTo3D === "function") scene.morphTo3D(0);
-      else viewer.scene.mode = this.Cesium.SceneMode.SCENE3D;
+      else {
+        viewer.scene.mode = this.Cesium.SceneMode.SCENE3D;
+        notifyMapDisplayCrsChange();
+      }
     }
   }
 
@@ -1178,6 +1201,7 @@ export class CesiumEngine implements MapEngine {
   }
   stopStoryCamera(): void {
     this.storyCameraToken++;
+    this.runningReset = null;
     this.live()?.camera.cancelFlight();
     this.settleStillFlight();
   }
@@ -1250,10 +1274,15 @@ export class CesiumEngine implements MapEngine {
       primitives.push(viewer.scene.primitives.add(points));
     } else {
       const positions = geometry.coordinates[0].map((p) => C.Cartesian3.fromDegrees(p[0], p[1]));
+      const holeRings = geometry.coordinates
+        .slice(1)
+        .filter((ring) => ring.length >= 3)
+        .map((ring) => ring.map((p) => C.Cartesian3.fromDegrees(p[0], p[1])));
+      const holes = holeRings.map((ring) => new C.PolygonHierarchy(ring));
       const fill = new C.Primitive({
         geometryInstances: new C.GeometryInstance({
           geometry: new C.PolygonGeometry({
-            polygonHierarchy: new C.PolygonHierarchy(positions),
+            polygonHierarchy: new C.PolygonHierarchy(positions, holes),
             perPositionHeight: true,
           }),
           attributes: {
@@ -1266,13 +1295,17 @@ export class CesiumEngine implements MapEngine {
           closed: true,
         }),
       });
+      const outlineInstances = [positions, ...holeRings].map(
+        (ringPositions) =>
+          new C.GeometryInstance({
+            geometry: new C.PolylineGeometry({ positions: ringPositions, width: 2 }),
+            attributes: {
+              color: C.ColorGeometryInstanceAttribute.fromColor(color),
+            },
+          }),
+      );
       const outline = new C.Primitive({
-        geometryInstances: new C.GeometryInstance({
-          geometry: new C.PolylineGeometry({ positions, width: 2 }),
-          attributes: {
-            color: C.ColorGeometryInstanceAttribute.fromColor(color),
-          },
-        }),
+        geometryInstances: outlineInstances,
         appearance: new C.PolylineColorAppearance({ translucent: true }),
       });
       primitives.push(viewer.scene.primitives.add(fill), viewer.scene.primitives.add(outline));
@@ -1727,6 +1760,7 @@ export class CesiumEngine implements MapEngine {
   private startFlight(): void {
     this.supersedePlacement();
     this.flightPending = true;
+    this.runningReset = null;
   }
 
   /**
@@ -1889,7 +1923,7 @@ export class CesiumEngine implements MapEngine {
       if (this.placementSuperseded) return;
       const height = groundHeightAt(this.Cesium, live, view.center[0], view.center[1]);
       if (Math.abs(height - this.lastGroundHeight) < 1) return;
-      this.applyView(view);
+      void this.applyView(view);
     };
     viewer.scene.globe.tileLoadProgressEvent.addEventListener(onTileLoad);
     this.disposers.push(() => {
@@ -1907,6 +1941,7 @@ export class CesiumEngine implements MapEngine {
       this.supersedePlacement();
       this.clampCameraToZoomRange();
       this.publishCameraView();
+      notifyMapDisplayCrsChange();
       // A projection preference that landed mid-morph is applied now.
       if (this.pendingProjection) this.applyProjection(this.pendingProjection);
     };
@@ -1932,6 +1967,7 @@ export class CesiumEngine implements MapEngine {
       // A flight the user took over mid-air stays theirs.
       const landedFlight = this.flightPending && !this.userMoved;
       this.flightPending = false;
+      this.runningReset = null;
       this.publishCameraView();
       if (landedFlight) this.adoptLandedFlight();
     };

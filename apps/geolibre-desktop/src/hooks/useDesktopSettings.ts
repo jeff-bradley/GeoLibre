@@ -18,9 +18,15 @@ import {
   reportCredentialStorageError,
 } from "../lib/credential-store";
 import {
+  isSecretAssistantField,
   mergeDesktopSettingsSecrets,
   splitDesktopSettingsSecrets,
 } from "../lib/desktop-settings-secrets";
+import {
+  reconcileIncomingDesktopSettingsSync,
+  reconcileOutgoingDesktopSettingsPersist,
+  type DesktopSettingsSyncBaselines,
+} from "../lib/desktop-settings-sync";
 import {
   DEFAULT_CUSTOM_COLOR,
   DEFAULT_THEME_SCHEME,
@@ -244,6 +250,10 @@ export interface DesktopLayoutSettings {
    * placemarks) scannable, like the Places tree in Google Earth (#3045).
    */
   compactLayerList: boolean;
+  /** Whether the bottom-center floating `map-glass` contextual action dock is shown. */
+  floatingActionDockVisible: boolean;
+  /** Whether the translucent empty-canvas quick-start launcher is shown when no layers are loaded. */
+  emptyCanvasLauncherVisible: boolean;
   layerPanelVisible: boolean;
   showProjectInfo: boolean;
   stylePanelVisible: boolean;
@@ -342,6 +352,8 @@ export const DEFAULT_DESKTOP_LAYOUT_SETTINGS: DesktopLayoutSettings = {
   bottomPanelsUnderMap: true,
   commentsPanelVisible: true,
   compactLayerList: false,
+  floatingActionDockVisible: true,
+  emptyCanvasLauncherVisible: true,
   layerPanelVisible: true,
   showProjectInfo: true,
   stylePanelVisible: true,
@@ -561,7 +573,27 @@ function normalizeAssistantProfiles(value: unknown, legacyEnv: unknown): Assista
         }
       }
 
-      profiles.push(foldLegacyProfileModelField({ id, name, provider, modelId, fieldValues }));
+      const configuredSecretKeys = Array.isArray(candidate.configuredSecretKeys)
+        ? [
+            ...new Set(
+              candidate.configuredSecretKeys
+                .filter((k): k is string => typeof k === "string")
+                .map((k) => k.trim())
+                .filter((k) => Boolean(k) && isSecretAssistantField(provider, k)),
+            ),
+          ].sort()
+        : [];
+
+      profiles.push(
+        foldLegacyProfileModelField({
+          id,
+          name,
+          provider,
+          modelId,
+          fieldValues,
+          ...(configuredSecretKeys.length > 0 ? { configuredSecretKeys } : {}),
+        }),
+      );
     }
   }
 
@@ -675,6 +707,14 @@ function normalizeDesktopLayoutSettings(layout: unknown): DesktopLayoutSettings 
       typeof candidate.compactLayerList === "boolean"
         ? candidate.compactLayerList
         : DEFAULT_DESKTOP_LAYOUT_SETTINGS.compactLayerList,
+    floatingActionDockVisible:
+      typeof candidate.floatingActionDockVisible === "boolean"
+        ? candidate.floatingActionDockVisible
+        : DEFAULT_DESKTOP_LAYOUT_SETTINGS.floatingActionDockVisible,
+    emptyCanvasLauncherVisible:
+      typeof candidate.emptyCanvasLauncherVisible === "boolean"
+        ? candidate.emptyCanvasLauncherVisible
+        : DEFAULT_DESKTOP_LAYOUT_SETTINGS.emptyCanvasLauncherVisible,
     layerPanelVisible:
       typeof candidate.layerPanelVisible === "boolean"
         ? candidate.layerPanelVisible
@@ -811,16 +851,64 @@ export function useDesktopSettingsPersistence() {
     if (!shouldPersistDesktopSettings()) return;
     saveDesktopSettings(useDesktopSettingsStore.getState().desktopSettings);
 
-    return useDesktopSettingsStore.subscribe((state, previous) => {
-      if (state.desktopSettings !== previous.desktopSettings) {
-        saveDesktopSettings(state.desktopSettings);
+    let applyingStorageSync = false;
+    // When another window adds or rotates a keychain-backed AI profile or
+    // access-key S3 connection this window cannot hydrate after boot, withhold
+    // only those specific unreadable items from this window's in-memory list
+    // while keeping the full persisted baseline so unrelated saves and local
+    // edits merge cleanly.
+    let deferredBaselines: DesktopSettingsSyncBaselines = {
+      aiProfiles: null,
+      s3Connections: null,
+    };
+    const unsubscribe = useDesktopSettingsStore.subscribe((state, previous) => {
+      if (state.desktopSettings !== previous.desktopSettings && !applyingStorageSync) {
+        const reconciled = reconcileOutgoingDesktopSettingsPersist(
+          previous.desktopSettings,
+          state.desktopSettings,
+          deferredBaselines,
+        );
+        deferredBaselines = reconciled.baselines;
+
+        saveDesktopSettings(reconciled.toPersist);
         if (credentialStorageLocation() === "keychain" && settingsKeychainWritable) {
+          const prevSecrets = splitDesktopSettingsSecrets(previous.desktopSettings).secrets;
+          const nextSecrets = splitDesktopSettingsSecrets(state.desktopSettings).secrets;
           void queueCredentialChanges(
-            splitDesktopSettingsSecrets(previous.desktopSettings).secrets,
-            splitDesktopSettingsSecrets(state.desktopSettings).secrets,
+            prevSecrets,
+            nextSecrets,
+            reconciled.forceRewriteSecretAccounts.length > 0
+              ? new Set(reconciled.forceRewriteSecretAccounts)
+              : undefined,
           );
         }
       }
     });
+
+    // Synchronize non-secret settings changes made in another open window while
+    // preserving this window's keychain-hydrated secrets and any group policy UI override.
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== DESKTOP_SETTINGS_STORAGE_KEY) return;
+      applyingStorageSync = true;
+      try {
+        const reconciled = reconcileIncomingDesktopSettingsSync({
+          current: useDesktopSettingsStore.getState().desktopSettings,
+          incoming: loadDesktopSettings(),
+          storageLocation: credentialStorageLocation(),
+          persistedUiProfileBaseline,
+        });
+        deferredBaselines = reconciled.baselines;
+        persistedUiProfileBaseline = reconciled.nextPersistedUiProfileBaseline;
+        useDesktopSettingsStore.getState().setDesktopSettings(reconciled.merged);
+      } finally {
+        applyingStorageSync = false;
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+
+    return () => {
+      unsubscribe();
+      window.removeEventListener("storage", handleStorage);
+    };
   }, []);
 }

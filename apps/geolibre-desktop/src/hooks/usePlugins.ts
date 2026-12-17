@@ -60,6 +60,9 @@ import {
   getTimelineState,
   isTimeSliderIdle,
   setTimelinePlaying,
+  setTimelineRange,
+  clearTimelineRange,
+  setTimelineGranularity,
   setTimelineTime,
   subscribeTimeline,
 } from "@geolibre/plugins/time-slider-state";
@@ -158,6 +161,9 @@ export function reportPluginError(pluginId: string, action: string, error: unkno
 const manager = new PluginManager();
 manager.onBeforeActivate((pluginId) => {
   void ensurePluginStylesLoaded(pluginId);
+});
+manager.onActivationError((pluginId, error) => {
+  reportPluginError(pluginId, "activate", error);
 });
 
 /**
@@ -870,7 +876,7 @@ export function useExternalPluginsReady(mapControllerRef: RefObject<MapEngine | 
     void ensureExternalPluginsLoadedWithSettings(desktopSettings, createAppAPI(mapControllerRef), {
       cancelPending: true,
     });
-  }, [pluginManifestUrls, additionalPluginDirectories, deploymentPolicyRevision]);
+  }, [pluginManifestUrls, additionalPluginDirectories, deploymentPolicyRevision, mapControllerRef]);
 
   return useSyncExternalStore(
     (listener) => {
@@ -1278,7 +1284,7 @@ export function activateTimeSliderForBinding(mapControllerRef?: RefObject<MapEng
   if (manager.isActive(TIME_SLIDER_PLUGIN_ID)) return;
   const before = JSON.stringify(projectPluginStateSnapshot());
   try {
-    manager.activate(TIME_SLIDER_PLUGIN_ID, createAppAPI(mapControllerRef));
+    void manager.activate(TIME_SLIDER_PLUGIN_ID, createAppAPI(mapControllerRef));
   } catch (error) {
     // Plugin controls are imperative MapLibre code, so a throw here would escape
     // React's error boundaries. Contain it, exactly as usePluginRegistry.toggle
@@ -1364,6 +1370,9 @@ const appApiHost: AppApiHost = {
   onTimelineChange: subscribeTimeline,
   setTimelineTime,
   setTimelinePlaying,
+  setTimelineRange,
+  clearTimelineRange,
+  setTimelineGranularity,
   setPluginDeckLayers,
   queryOvertureFeatures,
   registerRightPanel,

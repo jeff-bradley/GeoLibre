@@ -1,4 +1,5 @@
 import { showGlSearchResult } from "./gl-search-result";
+import { notifyMapDisplayCrsChange } from "./active-map-crs";
 import type * as mapboxgl from "mapbox-gl";
 import type { MapDiagnosticEvent } from "./map-diagnostic";
 import type * as maplibregl from "maplibre-gl";
@@ -76,6 +77,7 @@ import {
 } from "./mapbox-standard-style";
 import { arcgisOpacity } from "./vector-style";
 import { LayerControlHost, normalizeLayerBounds } from "./layer-control-host";
+import { resetOrientation } from "./orientation-reset";
 import { ResetBearingControl } from "./reset-bearing-control";
 import { MapboxGlobeControl } from "./mapbox-globe-control";
 import { registerCogDemSource, type CogDemSourceRegistration } from "./cog-dem-source";
@@ -667,13 +669,13 @@ export class MapboxEngine implements MapEngine {
     this.map?.zoomOut();
   }
   resetNorth(): void {
-    this.map?.resetNorth();
+    if (this.map) resetOrientation(this.map, { bearing: 0 });
   }
   resetNorthPitch(): void {
-    this.map?.resetNorthPitch();
+    if (this.map) resetOrientation(this.map, { bearing: 0, pitch: 0 });
   }
   resetPitch(): void {
-    this.map?.easeTo({ pitch: 0, duration: 1000 });
+    if (this.map) resetOrientation(this.map, { pitch: 0 });
   }
   fitBounds(bounds: MapExtent): void {
     const map = this.map;
@@ -781,7 +783,9 @@ export class MapboxEngine implements MapEngine {
         : null!,
     );
     map.setRenderWorldCopies(p.renderWorldCopies);
+    const prevProjection = this.readProjection();
     map.setProjection(p.projection);
+    if (this.readProjection() !== prevProjection) notifyMapDisplayCrsChange();
     // mapbox-gl announces neither change through an event the controls could
     // watch, so tell them directly.
     this.globeControl?.update();

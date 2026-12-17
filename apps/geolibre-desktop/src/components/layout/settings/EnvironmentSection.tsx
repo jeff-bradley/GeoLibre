@@ -4,7 +4,10 @@ import { Eye, EyeOff, Lock, Plus, Trash2, TriangleAlert, Unlock } from "lucide-r
 import { useMemo, type ComponentType, type ReactElement, type RefObject } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { credentialStorageLocation } from "../../../lib/credential-store";
-import { projectCredentialsInKeychain } from "../../../lib/project-credentials";
+import {
+  projectCredentialsInKeychain,
+  projectCredentialsStoredLocally,
+} from "../../../lib/project-credentials";
 import { supportsShareOAuth, useShareOAuthStore } from "../../../lib/share-oauth";
 import { resolveShareHost, shareHostLabel } from "../../../lib/share-geolibre";
 import { CredentialStorageNotice } from "../CredentialStorageNotice";
@@ -31,6 +34,7 @@ const SettingsTrans = Trans as ComponentType<SettingsTransProps>;
 
 const mapboxTokenComponents: TransComponents = {
   tokenLink: (
+    // eslint-disable-next-line jsx-a11y/control-has-associated-label -- react-i18next Trans injects localized link text
     <a
       className="underline"
       href="https://account.mapbox.com/access-tokens/"
@@ -42,6 +46,7 @@ const mapboxTokenComponents: TransComponents = {
 
 const arcgisKeyComponents: TransComponents = {
   keyLink: (
+    // eslint-disable-next-line jsx-a11y/control-has-associated-label -- react-i18next Trans injects localized link text
     <a
       className="underline"
       href="https://developers.arcgis.com/documentation/security-and-authentication/api-key-authentication/"
@@ -53,6 +58,7 @@ const arcgisKeyComponents: TransComponents = {
 
 const cesiumTokenComponents: TransComponents = {
   tokenLink: (
+    // eslint-disable-next-line jsx-a11y/control-has-associated-label -- react-i18next Trans injects localized link text
     <a
       className="underline"
       href="https://ion.cesium.com/tokens"
@@ -109,8 +115,10 @@ export function EnvironmentSection({
   const shareSettingsUrl = shareBaseUrl ? `${shareBaseUrl}/settings` : null;
   const keychainStorage = credentialStorageLocation() === "keychain";
   const projectKeychainWritable = projectCredentialsInKeychain();
+  const projectLocalWritable = projectCredentialsStoredLocally();
   const shareTokenComponents: TransComponents = {
     tokenLink: (
+      // eslint-disable-next-line jsx-a11y/control-has-associated-label -- react-i18next Trans injects localized link text
       <a
         className="underline"
         href={shareSettingsUrl ?? undefined}
@@ -337,7 +345,9 @@ export function EnvironmentSection({
             ? t("settings.env.secretsWarningKeychain")
             : keychainStorage
               ? t("settings.env.secretsWarningUnavailable")
-              : t("settings.env.secretsWarning")}
+              : projectLocalWritable
+                ? t("settings.env.secretsWarningBrowser")
+                : t("settings.env.secretsWarning")}
         </span>
       </div>
       <p className="text-xs text-muted-foreground">{t("settings.env.headerReferenceHint")}</p>

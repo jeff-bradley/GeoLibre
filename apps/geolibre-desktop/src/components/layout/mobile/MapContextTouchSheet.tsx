@@ -37,12 +37,15 @@ export interface MapContextTouchSheetProps {
   formatViewshedRadius: (meters: number) => string;
   onCopyCoords: () => void;
   onExplorePlace: () => void;
+  onExplainThisArea?: () => void;
   onCopyGeoJson: () => void;
   onCenterHere: () => void;
   onZoomInHere: () => void;
   onDirections: (role: "origin" | "destination") => void;
   onBufferHere: (preset: QuickBufferPreset) => void;
+  onBufferCustomHere?: () => void;
   onTravelTimeHere: (mode: "auto" | "pedestrian") => void;
+  onTravelTimeCustomHere?: () => void;
   onViewshedHere: (radiusMeters: number) => void;
   onLineOfSightHere: () => void;
   onOpenBufferProcessing: () => void;
@@ -67,12 +70,15 @@ export function MapContextTouchSheet({
   formatViewshedRadius,
   onCopyCoords,
   onExplorePlace,
+  onExplainThisArea,
   onCopyGeoJson,
   onCenterHere,
   onZoomInHere,
   onDirections,
   onBufferHere,
+  onBufferCustomHere,
   onTravelTimeHere,
+  onTravelTimeCustomHere,
   onViewshedHere,
   onLineOfSightHere,
   onOpenBufferProcessing,
@@ -113,6 +119,17 @@ export function MapContextTouchSheet({
               label: t("mapContextMenu.whatsHere"),
               icon: <BookOpen className="h-4 w-4" />,
               onSelect: onExplorePlace,
+            },
+          ]
+        : []),
+      ...(onExplainThisArea
+        ? [
+            {
+              kind: "action" as const,
+              id: "explain-this-area",
+              label: t("mapContextMenu.explainThisArea"),
+              icon: <Sparkles className="h-4 w-4" />,
+              onSelect: onExplainThisArea,
             },
           ]
         : []),
@@ -165,6 +182,17 @@ export function MapContextTouchSheet({
         icon: <Circle className="h-4 w-4" />,
         onSelect: () => onBufferHere(preset),
       })),
+      ...(onBufferCustomHere
+        ? [
+            {
+              kind: "action" as const,
+              id: "buffer-custom",
+              label: t("quickAnalysis.bufferCustomHere"),
+              icon: <Circle className="h-4 w-4" />,
+              onSelect: onBufferCustomHere,
+            },
+          ]
+        : []),
       {
         kind: "action",
         id: "drive-time",
@@ -179,6 +207,17 @@ export function MapContextTouchSheet({
         icon: <Route className="h-4 w-4" />,
         onSelect: () => onTravelTimeHere("pedestrian"),
       },
+      ...(onTravelTimeCustomHere
+        ? [
+            {
+              kind: "action" as const,
+              id: "travel-time-custom",
+              label: t("quickAnalysis.travelTimeCustomHere"),
+              icon: <Route className="h-4 w-4" />,
+              onSelect: onTravelTimeCustomHere,
+            },
+          ]
+        : []),
       ...viewshedRadiiMeters.map((radiusMeters) => ({
         kind: "action" as const,
         id: `viewshed-${radiusMeters}`,
@@ -264,6 +303,7 @@ export function MapContextTouchSheet({
     onCopyCoords,
     hasExplorePlace,
     onExplorePlace,
+    onExplainThisArea,
     onCopyGeoJson,
     onCenterHere,
     onZoomInHere,
@@ -272,7 +312,9 @@ export function MapContextTouchSheet({
     bufferPresets,
     formatDistance,
     onBufferHere,
+    onBufferCustomHere,
     onTravelTimeHere,
+    onTravelTimeCustomHere,
     viewshedRadiiMeters,
     formatViewshedRadius,
     viewshedBusy,

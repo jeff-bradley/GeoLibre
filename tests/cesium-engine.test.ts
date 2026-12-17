@@ -7,6 +7,7 @@ import {
   TerrainProvider,
 } from "@cesium/engine";
 import { beforeEach, describe, it } from "node:test";
+import { MAP_CRS_CHANGE_EVENT, MAP_DISPLAY_CRS_EVENT } from "../packages/core/src/map-crs";
 import { useAppStore } from "../packages/core/src/store";
 import { DEFAULT_LAYER_STYLE, type MapViewState } from "../packages/core/src/types";
 import {
@@ -1182,17 +1183,46 @@ describe("CesiumEngine animation durations", () => {
 
   const durationOf = (flight: unknown) => (flight as { duration?: number }).duration;
 
-  it("matches the 2D map's 1s orientation resets", () => {
-    // MapLibre's resetNorth/resetNorthPitch animate over 1s and
-    // MapController.resetPitch sets 1000ms explicitly to match them. A 500ms
-    // globe would run the same click at double speed (#2265 review).
+  it("matches the 2D map's 300ms orientation resets", () => {
+    // Every engine shares ORIENTATION_RESET_MS, so the same click runs at one
+    // speed whichever renderer draws (#2265 review).
     for (const reset of ["resetNorth", "resetNorthPitch", "resetPitch"] as const) {
       const fakes = makeViewer();
       const engine = new CesiumEngine(makeCesium(), fakes.viewer);
       engine[reset]();
-      assert.equal(durationOf(fakes.flights[0]), 1, `${reset} must animate over 1s`);
+      assert.equal(durationOf(fakes.flights[0]), 0.3, `${reset} must animate over 300ms`);
       engine.destroy();
     }
+  });
+
+  it("finishes a running orientation reset when the other one starts (#4137)", () => {
+    const fakes = makeViewer();
+    const engine = new CesiumEngine(makeCesium(), fakes.viewer);
+    type Flight = { offset: { heading: number }; complete: () => void };
+    const last = () => fakes.flights.at(-1) as Flight;
+    // The fake lands a flight at once, so put the camera back part-way.
+    const midFlight = () =>
+      fakes.viewer.camera.lookAt(
+        { x: 0, y: 0, z: 0 } as never,
+        { heading: Math.PI / 4, pitch: -Math.PI / 4, range: 1e6 } as never,
+      );
+    const resetPitchHeading = () => {
+      midFlight();
+      engine.resetPitch();
+      return last().offset.heading;
+    };
+    const keepsBearing = (heading: number) => Math.abs(heading - Math.PI / 4) < 1e-6;
+
+    engine.resetNorth();
+    assert.equal(resetPitchHeading(), 0, "the bearing reset is carried over");
+
+    last().complete();
+    assert.ok(keepsBearing(resetPitchHeading()), "a landed reset is not carried over");
+
+    engine.resetNorth();
+    engine.zoomIn();
+    assert.ok(keepsBearing(resetPitchHeading()), "nor is one another move cancelled");
+    engine.destroy();
   });
 
   it("matches MapController.flyTo's 800ms default when no duration is given", () => {
@@ -1947,6 +1977,43 @@ it("reports the projected scene modes and the 3D globe", () => {
   f.setSceneMode(C.SceneMode.SCENE3D);
   assert.equal(engine.readProjection(), "globe");
   engine.destroy();
+});
+
+it("dispatches MAP_DISPLAY_CRS_EVENT (not MAP_CRS_CHANGE_EVENT) when a native scene-mode morph completes", () => {
+  const C = makeCesium();
+  const f = makeViewer();
+  const engine = new CesiumEngine(C, f.viewer);
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const target = new EventTarget();
+  let displayNotifications = 0;
+  let crsNotifications = 0;
+  target.addEventListener(MAP_DISPLAY_CRS_EVENT, () => {
+    displayNotifications += 1;
+  });
+  target.addEventListener(MAP_CRS_CHANGE_EVENT, () => {
+    crsNotifications += 1;
+  });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: target,
+  });
+  try {
+    f.setSceneMode(C.SceneMode.SCENE2D);
+    f.morphComplete.emit();
+    assert.equal(displayNotifications, 1);
+    assert.equal(crsNotifications, 0);
+    assert.equal(engine.readProjection(), "mercator");
+
+    f.setSceneMode(C.SceneMode.SCENE3D);
+    f.morphComplete.emit();
+    assert.equal(displayNotifications, 2);
+    assert.equal(crsNotifications, 0);
+    assert.equal(engine.readProjection(), "globe");
+  } finally {
+    if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+    engine.destroy();
+  }
 });
 
 it("remembers a hidden control's corner and refuses unregistered/pane controls", () => {

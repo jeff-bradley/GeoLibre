@@ -237,7 +237,8 @@ export interface GeoLibreAppAPI {
   ) => Promise<string>;
   setZarrLayerSelector?: (
     layerId: string,
-    selector: Record<string, number | string>
+    // import type { ZarrLayerSelector } from "@geolibre/core";
+    selector: ZarrLayerSelector
   ) => Promise<boolean>;
   // Click-to-value / region statistics on a Zarr layer (see "Zarr layers").
   queryZarrLayer?: (
@@ -255,7 +256,11 @@ export interface GeoLibreAppAPI {
   // Layers-panel groups (folders). See "Layer groups" below.
   addLayerGroup?: (name?: string, layerIds?: string[]) => string;
   listLayerGroups?: () => GeoLibreLayerGroupSummary[];
-  moveLayersToGroup?: (layerIds: string[], groupId: string | null) => void;
+  moveLayersToGroup?: (
+    layerIds: string[],
+    groupId: string | null,
+    beforeLayerId?: string
+  ) => void;
   moveLayerGroupToGroup?: (id: string, parentId: string | null) => void;
   removeLayerGroup?: (id: string) => void;
   // Time Slider adapters (see "Driving a layer's own time dimension" below).
@@ -406,7 +411,7 @@ export interface GeoLibreAppAPI {
   getOAuthRedirectUri?: () => string;
   authorizeInPopup?: (
     authorizationUrl: string,
-    options?: { timeoutMs?: number }
+    options?: { timeoutMs?: number; issuer?: string }
   ) => Promise<string>;
   // Top toolbar menus (see "Toolbar menus" below).
   registerToolbarMenu?: (menu: GeoLibreToolbarMenu) => () => void;
@@ -955,6 +960,9 @@ const basins = app.addLayerGroup?.("Basins", [catchmentLayerId]) ?? null;
 
 // Append to a folder you created earlier rather than creating a second one
 // with the same name. A null group id lifts the layers back to the root.
+// Pass `beforeLayerId` (an id from `getLayers()`, bottom-first) to place the
+// moved layers beneath that layer; when anchoring to another group, pass its
+// bottom-most member so group contiguity preserves the placement.
 app.moveLayersToGroup?.([outletLayerId], basins);
 
 // Nest a folder inside another one. A null parent lifts it back to the root.
@@ -1317,7 +1325,7 @@ Do not bundle `@carbonplan/zarr-layer` in a plugin: a second copy ships a duplic
 ```typescript
 export interface GeoLibreZarrLayerOptions {
   variable: string; // array to render (required)
-  selector?: Record<string, number | string>; // non-spatial dims, e.g. { time: 0 }
+  selector?: ZarrLayerSelector; // non-spatial dims, see "Selectors" below
   clim?: [number, number];
   colormap?: string | string[]; // named ramp ("viridis") or hex stops
   opacity?: number;
@@ -1341,7 +1349,7 @@ const layerId = await app.addZarrLayer?.(
   "https://example.no/senorge.zarr",
   {
     variable: "tmax",
-    selector: { time: 0 },
+    selector: { time: { selected: 0, type: "index" } },
     clim: [-30, 30],
     colormap: "viridis",
     crs: "EPSG:32633",
@@ -1351,7 +1359,7 @@ const layerId = await app.addZarrLayer?.(
 // Drive a time slider without rebuilding the layer: the renderer keeps the
 // chunks it already fetched. (`addZarrLayer` is optional, so guard the id.)
 if (layerId) {
-  await app.setZarrLayerSelector?.(layerId, { time: 12 });
+  await app.setZarrLayerSelector?.(layerId, { time: { selected: 12, type: "index" } });
 }
 ```
 
@@ -1363,12 +1371,19 @@ With `icechunk` set, the URL names an Icechunk repository rather than a plain Za
 await app.addZarrLayer?.("Precipitation", "https://example.org/stac/rasters/precip/precip.icechunk/", {
   variable: "precip",
   icechunk: { branch: "main" },
-  selector: { t: 0 },
+  selector: { t: { selected: 0, type: "index" } },
   clim: [0, 500],
 });
 ```
 
-`selector` picks a slice by coordinate **value**, not by index: on a `month` axis of 1-12, December is `{ month: 12 }`. The panel's Selector (JSON) field means the same thing, and editing it now re-slices the layers already on the map.
+### Selectors
+
+`selector` picks one slice of each non-spatial dimension. On a `month` axis of 1-12, December is either of these:
+
+- `{ month: { selected: 11, type: "index" } }`: by array position. The Time Slider and GeoLibre's own panels write this form.
+- `{ month: { selected: 12, type: "value" } }`: by coordinate value. A string such as `{ band: "prec" }` is shorthand for it. The ArcGIS renderer reads positions only, and the 3D globe matches numbers, plus dates on an axis named `time`, but draws the first slice for other text. MapLibre reads a number that matches no coordinate as a position, so prefer the index form for numbers.
+
+Avoid a bare number (`{ month: 12 }`): MapLibre matches it against the coordinate values first and falls back to a position, while the 3D globe and ArcGIS read it as a position. The panel's Selector (JSON) field takes the same forms, and editing it re-slices the layers already on the map.
 
 ### Click-to-value and region statistics
 
@@ -1420,7 +1435,9 @@ map.on("click", async (event) => {
 });
 
 // Zonal statistics: every pixel inside a polygon, on another time slice.
-const region = await app.queryZarrLayer?.(layerId, aoi.geometry, { time: 12 });
+const region = await app.queryZarrLayer?.(layerId, aoi.geometry, {
+  time: { selected: 12, type: "index" },
+});
 ```
 
 The renderer already holds the store's grid, so it does the reprojection and fill-value masking: pass a WGS84 `[lng, lat]` straight from a map click rather than opening the store again with your own zarrita point read. Note the returned `coordinates` are in the store's **source** CRS (Web Mercator meters for EPSG:3857, degrees for EPSG:4326, source units for a custom-proj4 dataset), not WGS84.
@@ -1550,9 +1567,29 @@ app.setTimelineTime?.(new Date("2026-03-01T08:30:00Z"));
 
 // Play or pause. Returns false when the dock is not open.
 app.setTimelinePlaying?.(true);
+
+// Set the range, for example to step sub-hour data by the minute. `granularity`
+// ("second" | "minute" | "hour" | "day" | "month" | "year") and `interval` (a
+// positive integer number of units per step) are optional; without a
+// granularity the unit is derived from the span.
+app.setTimelineRange?.({
+  start: new Date("2026-03-01T08:00:00Z"),
+  end: new Date("2026-03-01T09:00:00Z"),
+  granularity: "minute",
+});
+
+// Change only the step unit. The dock offers the unit if it does not yet.
+app.setTimelineGranularity?.("second");
+
+// Give the range back (see "A range you set is held" below).
+app.clearTimelineRange?.();
 ```
 
-All dates are plain `Date` copies, and `granularity` is a string, so the dock control's own types are not part of the API. A subscription follows the dock across a project load, which replaces the control; whenever the dock opens or is replaced while you are subscribed, your listener is called once with its state. Closing the dock does not call it. A listener may move the timeline, but must not keep moving it on every call: after 1000 nested changes in one pass the rest are dropped with a warning. The subscription is dropped when your plugin deactivates (call the returned function earlier if you are done). After deactivation, `setTimelineTime` and `setTimelinePlaying` return false and change nothing. Typed optional for forward-compatibility; call everything with optional chaining. With a regular range, the Time Slider steps by second, minute, hour, day, month or year, so the marker lands on those steps. With an explicit date list, it steps between those dates, and the gaps can be irregular. Each step keeps its exact timestamp.
+All dates are plain `Date` copies, and `granularity` is a string, so the dock control's own types are not part of the API. A subscription follows the dock across a project load, which replaces the control; whenever the dock opens or is replaced while you are subscribed, your listener is called once with its state. Closing the dock does not call it. A listener may move the timeline, but must not keep moving it on every call: after 1000 nested changes in one pass the rest are dropped with a warning. The subscription is dropped when your plugin deactivates (call the returned function earlier if you are done). After deactivation, `setTimelineTime`, `setTimelinePlaying`, `setTimelineRange`, `setTimelineGranularity` and `clearTimelineRange` return false and change nothing. Typed optional for forward-compatibility; call everything with optional chaining. With a regular range, the Time Slider steps by second, minute, hour, day, month or year, so the marker lands on those steps. With an explicit date list, it steps between those dates, and the gaps can be irregular. Each step keeps its exact timestamp.
+
+**Step units.** When the range comes from the data (bound layers, data cubes, KML frames, `registerTemporalLayer`), the dock picks the step from the span: `second` below 5 minutes, `minute` below 2 hours, `hour` up to 2 days, `day` up to 120 days, `month` up to 3 years, `year` beyond (a single instant keeps `hour`). That keeps the track at a few hundred steps at most. The unit it needs is added to the dock's unit pills, and a sub-hour unit also adds the coarser sub-hour units and `hour` so the user can zoom out. The default pills (year, month, day) are unchanged.
+
+**A range you set is held.** `setTimelineRange` returns true once the dock has the new range, and fires `onTimelineChange` like any other change. It returns false, changing nothing, when the dock is not open, when your plugin is no longer active, or when the request is invalid (a date that is not valid, `start` not before `end`, an unknown unit, an `interval` that is not a positive integer). While the range is held, the dock does not recompute it from bound layers, data cubes or time-overlay frames, so layers that come and go do not undo it. It is released when you call `clearTimelineRange`, when another plugin calls `setTimelineRange` (the last caller holds it), or when your plugin deactivates. On release the dock gets the range it had before your first call back, then derives it from the bound layers again if there are any. A range held for a dock that is then closed or replaced (a project load, or another plugin replacing the dock's timeline configuration) is dropped without being restored. `clearTimelineRange` returns true when a range held for your plugin was released. `setTimelineGranularity` is lighter: like a click on the dock's own unit pills it is not held, so a later change to the bound layers may reset the unit, unless a range is held.
 
 ## Activating and deactivating other plugins
 
@@ -1987,7 +2024,8 @@ signInButton.onclick = async () => {
 
 - **Call it from a click handler, before any `await`.** Browsers only allow a popup opened as part of a user gesture, so build the URL (including the PKCE challenge) ahead of time.
 - **The request must carry `state` and the app's redirect URI.** `redirect_uri` must equal `app.getOAuthRedirectUri()`, which is the callback page on the web (it follows the site's base path) and `org.geolibre.desktop:/oauth/callback` on the desktop; register both with the provider if the plugin runs in both. A callback is accepted only from that popup, at the app's origin, with the request's `state`.
-- **Failures** reject with an error whose `reason` is `invalid-request` (no `state`, another redirect URI, not an HTTP(S) URL, or a `timeoutMs` that isn't a positive number of milliseconds up to 2,147,483,647), `popup-blocked`, `already-pending`, `access-denied`, `invalid-callback`, `cancelled` (the popup was closed), `timeout` (five minutes by default; pass `{ timeoutMs }`), `restart-required` (the desktop callback receiver is not running), or `launch-failed` (the desktop app could not open the system browser).
+- **Providers that send `iss`.** Pass `{ issuer }` (for example the issuer a Keycloak realm publishes) and the callback must carry an `iss` that equals it exactly (RFC 9207), otherwise the call rejects with `invalid-callback`; without `issuer`, a callback that carries any `iss` is refused.
+- **Failures** reject with an error whose `reason` is `invalid-request` (no `state`, another redirect URI, not an HTTP(S) URL, an `issuer` that is not an HTTP(S) URL, or a `timeoutMs` that isn't a positive number of milliseconds up to 2,147,483,647), `popup-blocked`, `already-pending`, `access-denied`, `invalid-callback`, `cancelled` (the popup was closed), `timeout` (five minutes by default; pass `{ timeoutMs }`), `restart-required` (the desktop callback receiver is not running), or `launch-failed` (the desktop app could not open the system browser).
 - **One plugin sign-in at a time.** A second call while one is in progress rejects with `already-pending` and leaves the first alone. On the desktop the deep-link receiver is shared with the app's own sign-ins, so those wait for each other too; on the web, the app's ArcGIS sign-in uses its own popup and can run alongside a plugin's.
 - **The token request is the plugin's.** Use `app.nativeFetch` on the desktop if the token endpoint does not allow cross-origin requests, and keep refresh tokens in `app.credentials`.
 
@@ -2686,7 +2724,7 @@ Declare `runtime` (`"iframe"` or `"worker"`) and a `permissions` object in
   "name": "Community Weather",
   "version": "1.0.0",
   "entry": "index.js",
-  "runtime": "iframe",
+  "runtime": "worker",
   "permissions": {
     "capabilities": ["mapRead", "layersWrite", "ui", "network", "storage"],
     "allowedHosts": ["api.open-meteo.com"],
@@ -2695,15 +2733,17 @@ Declare `runtime` (`"iframe"` or `"worker"`) and a `permissions` object in
 }
 ```
 
-- `runtime`: `"iframe"` (default whenever `permissions` is declared; executes
-  in a `<iframe sandbox="allow-scripts">` srcdoc loading a `blob:` bootstrap
-  script under `script-src blob:; connect-src 'none'` CSP for strict network
-  and origin isolation), `"worker"` (Web Worker with ambient network/storage
-  globals locked down as best-effort isolation; prefer `"iframe"` for strict
-  CSP network isolation), or legacy `"host"` (cannot be combined with
-  `permissions`; legacy manifests without `runtime` or `permissions` continue
-  to run in `"host"` mode for backward compatibility). Sandboxed plugins use
-  classic `.js` entries and cannot inject host-document CSS.
+- `runtime`: `"worker"` (default whenever `permissions` is declared; executes
+  off the main thread in an opaque-origin `blob:` Web Worker spawned inside a
+  `<iframe sandbox="allow-scripts">` launcher under
+  `script-src blob:; worker-src blob:; connect-src 'none'` CSP and bridged to
+  the host via a transferred `MessageChannel` port) or `"iframe"` (runs the
+  bootstrap script directly inside `<iframe sandbox="allow-scripts">` under
+  `script-src blob:; connect-src 'none'` CSP). Legacy `"host"` cannot be
+  combined with `permissions` (legacy manifests without `runtime` or
+  `permissions` continue to run in `"host"` mode for backward compatibility).
+  Sandboxed plugins use classic `.js` entries and cannot inject host-document
+  CSS.
 - `permissions.capabilities`: explicit allowlist of sandbox RPC capabilities:
   `mapRead`, `mapWrite`, `layersRead`, `layersWrite` (removals are scoped to
   layers created by the plugin), `ui` (declarative JSON UI trees only, no raw
@@ -2714,10 +2754,22 @@ Declare `runtime` (`"iframe"` or `"worker"`) and a `permissions` object in
   enforcement), and `storage` (string key/value quota-bounded scoped storage).
 - `permissions.allowedHosts`: exact public hostnames permitted for
   `network.fetch` (wildcards, paths, and private/loopback/IPv4-mapped IPv6
-  hosts are rejected; IDN hostnames are normalized to Punycode).
+  hosts are rejected, as are local-network names: a single label such as
+  `gis-server`, or a name under `.local`, `.lan`, `.home.arpa` or another
+  local suffix, with or without a trailing dot; IDN hostnames are normalized
+  to Punycode). `isPrivateHostname` in `@geolibre/core` holds the full list.
 - `permissions.maxUiNodes`: maximum declarative UI nodes (including `select`
   options) accepted per `ui.render` call.
-- Lifecycle & integrity: `SandboxedPluginHost.waitForActivation()` resolves
-  with the guest's activation outcome (including top-level module load errors),
-  and `computePluginBundleHash` pins canonicalized `runtime` and `permissions`
-  so manifest permission changes invalidate existing pin approvals.
+- Lifecycle & integrity: `createSandboxedExternalPlugin` returns an async
+  `activate()` that awaits `SandboxedPluginHost.waitForActivation()` with a
+  60-second default timeout (configurable via `activationTimeoutMs`). Guest
+  load errors, activation errors, and timeouts tear down the sandbox, roll back
+  activation in `PluginManager`, and report the error via
+  `PluginManager.onActivationError` and `getLastActivationError`.
+  `computePluginBundleHash` produces versioned `v2:<sha256>` digests covering
+  `entrySource`, `styleSource`, `id`, `runtime`, `permissions`, `assistant`,
+  and `activeByDefault`. Existing legacy unversioned (`v1`) pins remain
+  verifiable and upgrade silently only when the manifest introduces no
+  unreviewed `assistant` or `activeByDefault` declarations and matches any
+  pinned plugin ID; otherwise the bundle is held back as `"changed"` for
+  explicit reload approval.
