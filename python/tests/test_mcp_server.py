@@ -17,6 +17,7 @@ import re
 import sys
 from collections import deque
 from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
@@ -868,6 +869,25 @@ def test_each_layer_tool_adds_a_layer_of_its_type(
     assert described["layers"][0]["type"] == expected_type
 
 
+def test_add_wfs_layer_infers_endpoint_version(server, project_path, tmp_path):
+    call(
+        server,
+        "add_wfs_layer",
+        path=project_path,
+        name="States",
+        endpoint="https://example.com/wfs?VERSION=1.1.0",
+        type_name="topp:states",
+        max_features=20,
+    )
+
+    layer = json.loads((tmp_path / project_path).read_text())["layers"][0]
+    query = parse_qsl(urlsplit(layer["sourcePath"]).query)
+    assert layer["source"]["version"] == "1.1.0"
+    assert ("version", "1.1.0") in query
+    assert ("typeName", "topp:states") in query
+    assert ("maxFeatures", "20") in query
+
+
 def test_get_point_cloud_annotations_counts_labels_and_lists_boxes(server, project_path, tmp_path):
     """Summarizes what the app's annotator saved, without echoing every point."""
     import base64
@@ -1087,6 +1107,29 @@ def test_set_layer_popup_writes_fields_labels_and_kinds(server, project_path):
             },
         ],
     }
+
+
+def test_set_layer_popup_ranks_a_number_field(server, project_path):
+    call(server, "add_geojson_layer", path=project_path, name="Cities", data=json.dumps(POINT_FC))
+    result = call(
+        server,
+        "set_layer_popup",
+        path=project_path,
+        layer="Cities",
+        fields=["name", {"field": "pop", "kind": "number", "rank": "highest"}],
+    )
+    assert result["popup"]["fields"] == [
+        {"field": "name"},
+        {"field": "pop", "kind": "number", "rank": "highest"},
+    ]
+    message = call_error(
+        server,
+        "set_layer_popup",
+        path=project_path,
+        layer="Cities",
+        fields=[{"field": "name", "rank": "highest"}],
+    )
+    assert 'rank needs kind="number"' in message
 
 
 def test_set_layer_popup_records_the_popup_and_image_sizes(server, project_path):

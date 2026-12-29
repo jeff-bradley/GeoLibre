@@ -1,4 +1,5 @@
 import {
+  hasLayerVectorData,
   isStyleLibraryTargetLayer,
   styleValue,
   supportsServerSavedViews,
@@ -23,7 +24,7 @@ import { importedStyleNote, type ImportedStyleNote } from "../../../lib/style-im
 import { AttributeFormSection } from "../AttributeFormSection";
 import { EditorTrackingSection } from "../EditorTrackingSection";
 import { LayerJoinsSection } from "../LayerJoinsSection";
-import { PasteStyleDialog } from "../PasteStyleDialog";
+import { LazyDialogMount, PasteStyleDialog } from "../../layout/toolbar/LazyDialogs";
 import { PopupSection } from "../PopupSection";
 import { FloorPickerSection } from "../../floor-picker/FloorPickerSection";
 import { QuickFiltersSection } from "../QuickFiltersSection";
@@ -559,12 +560,9 @@ export function VectorStylePanel({
             </>
           ) : null}
           {/* The Popup & Hover Tooltip designer reads the layer's attribute field profile
-              to offer fields for configuration. In addition to standard in-memory GeoJSON layers
-              (which populate layer.geojson), vector tile layers (PMTiles / vector-tiles) and
-              GeoParquet layers stream features directly into WebGL and store their column metadata
-              in layer.metadata.fields. Rendering PopupSection for these formats enables interactive
-              hover tooltips and identify click popups across all vector data sources. */}
-          {layer.geojson ||
+              (GeoJSON, GeoArrow batches, PMTiles/vector-tiles, and GeoParquet metadata.fields).
+              Keyed by layer so a half-edited expression never carries over to the next layer. */}
+          {hasLayerVectorData(layer) ||
           layer.type === "vector-tiles" ||
           layer.type === "pmtiles" ||
           (layer.metadata?.fields &&
@@ -608,20 +606,22 @@ export function VectorStylePanel({
               : t("style.footerMaplibre")}
       </p>
       {expressionBuilderDialog}
-      <PasteStyleDialog
-        open={pasteStyleOpen}
-        onOpenChange={setPasteStyleOpen}
-        onApply={(imported) => {
-          // Merge onto the store's current style, not the one this render closed over: the box can
-          // sit open while the panel's own controls edit the same layer. The layer *identity* is
-          // safe to close over, because a change of selection closes the dialog above.
-          const latest = useAppStore.getState().layers.find((c) => c.id === layer.id);
-          // Removed while the box was open — nothing to style.
-          if (!latest) return;
-          updateLayer(layer.id, { style: imported.apply(latest.style) });
-          setPasteStyleNotice(importedStyleNote(t, imported.warnings));
-        }}
-      />
+      <LazyDialogMount open={pasteStyleOpen}>
+        <PasteStyleDialog
+          open={pasteStyleOpen}
+          onOpenChange={setPasteStyleOpen}
+          onApply={(imported) => {
+            // Merge onto the store's current style, not the one this render closed over: the box can
+            // sit open while the panel's own controls edit the same layer. The layer *identity* is
+            // safe to close over, because a change of selection closes the dialog above.
+            const latest = useAppStore.getState().layers.find((c) => c.id === layer.id);
+            // Removed while the box was open — nothing to style.
+            if (!latest) return;
+            updateLayer(layer.id, { style: imported.apply(latest.style) });
+            setPasteStyleNotice(importedStyleNote(t, imported.warnings));
+          }}
+        />
+      </LazyDialogMount>
     </aside>
   );
 }

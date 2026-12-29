@@ -99,7 +99,7 @@ add_planetary_computer_layer(path, collection, item=None, name=None, datetime=No
 add_ogc_layer(path, name, service, endpoint, layers=None, styles="",
               image_format="image/png", transparent=True, tile_size=256,
               version="1.1.1", crs=None, bounds=None, index=None)
-add_wfs_layer(path, name, endpoint, type_name, version="2.0.0",
+add_wfs_layer(path, name, endpoint, type_name, version=None,
               output_format="application/json", srs_name="EPSG:4326",
               max_features=1000, index=None)
 add_arcgis_layer(path, name, url, service="map", tiled=False, sublayers=None,
@@ -174,7 +174,12 @@ add_streaming_layer(path, name, protocol, url, topic=None, entity_id_field=None,
   warps those tiles into Web Mercator, while the web build and `export_html`
   pages cannot show them.
 - `add_wfs_layer` stores only the GetFeature request; the app downloads the
-  features when the project opens, so nothing is inlined.
+  features when the project opens, so nothing is inlined. Omit `version` (or
+  pass a blank value) to infer `2.0.0`, `1.1.0`, or `1.0.0` from the endpoint's
+  first non-empty `VERSION` when decoded `SERVICE` is absent, blank, or WFS.
+  Numeric patch variants map to those form-supported versions; all other
+  inferred values use `2.0.0`. A nonblank explicit version is stripped and used
+  as-is.
 - `add_arcgis_layer`: `map` and `image` draw raster tiles from the service's
   `/export` or `/exportImage` endpoint (`sublayers` like `"0,2"` for a
   MapServer, `rendering_rule` such as `{"rasterFunction": "Hillshade"}` for
@@ -251,9 +256,13 @@ strings (`"#3b82f6"`).
 Without it a layer shows its name plus every visible property. Each `fields`
 entry is a property name or an object with `field` plus any of `label`, `kind`,
 `hover`, `decimals`, `thousands`, `date_format`, `prefix`, `suffix`,
-`link_label`. `kind` is `auto`, `text`, `number`, `date`, `link` (an http(s) URL
-becomes an anchor) or `image` (an http(s) URL or inline base64 raster data URL
-becomes a thumbnail). `tooltip` takes the property names to put in the hover
+`link_label`, `rank`. `kind` is `auto`, `text`, `number`, `date`, `link` (an
+http(s) URL becomes an anchor) or `image` (an http(s) URL or inline base64
+raster data URL becomes a thumbnail). `rank` (`highest` or `lowest`, on a
+`number` field only) makes the click popup say where the feature's value stands
+among the layer's features, such as "12th highest of 67"; it shows on a layer
+that holds its features (GeoJSON), not on a tile layer or one that loads only
+the features in view. `tooltip` takes the property names to put in the hover
 tip; `[]` turns the tip off. `max_width` (288–1200) is how wide the click popup
 may draw and `image_height` (40–1200) how tall an `image` field's thumbnail may
 draw inside it, both in CSS pixels; a thumbnail keeps its aspect ratio, so raise

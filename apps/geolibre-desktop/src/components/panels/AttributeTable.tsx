@@ -41,10 +41,7 @@ import {
   arcGISAttachmentObjectId,
   arcGISAttachmentSupport,
 } from "@geolibre/plugins/arcgis-attachments";
-import {
-  arcGISAttributeConstraints,
-  arcGISLayerHasPendingEdits,
-} from "@geolibre/plugins/arcgis-layer";
+import { arcGISAttributeConstraints } from "@geolibre/plugins/arcgis-layer";
 import {
   arcGISRelatedParentObjectId,
   arcGISRelationships,
@@ -111,6 +108,7 @@ import {
 import {
   type MouseEvent as ReactMouseEvent,
   type RefObject,
+  useDeferredValue,
   useEffect,
   useMemo,
   useRef,
@@ -119,6 +117,8 @@ import {
 } from "react";
 import { isTauri } from "../../lib/tauri-io";
 import { isRefreshableLayer } from "../../lib/layer-refresh";
+import { isLayerRefreshBlockedByLiveEdits } from "../../lib/layer-refresh-edits";
+import { getOutboxSnapshot, subscribeOutbox } from "../../lib/edit-sync/edit-outbox-store";
 import { isLocalFileLayer } from "../../lib/local-file-watch";
 import type { LayerRefreshStatus } from "./layer-panel/layer-panel-utils";
 import {
@@ -126,7 +126,6 @@ import {
   hiddenColumns,
   visibleColumns,
   type NewColumnType,
-  attributeValuesMatchQuery,
   numericColumnSet,
 } from "../../lib/attribute-columns";
 import { type CalcOutputType } from "../../lib/attribute-expression";
@@ -174,6 +173,12 @@ import {
 } from "./attribute-table/table-sizes";
 import { useTableResize } from "./attribute-table/useTableResize";
 import { createLazyGeoArrowFeatureMap } from "./attribute-table/lazy-geoarrow-feature-map";
+import {
+  ATTRIBUTE_FUZZY_MAX_CELLS,
+  ATTRIBUTE_FUZZY_MAX_ROWS,
+  matchesAttributeQuickFilter,
+  prepareAttributeFilter,
+} from "../../lib/attribute-filter";
 
 const EMPTY_DRAFTS: AttributeDrafts = {};
 
@@ -692,17 +697,41 @@ export function AttributeTable({
   // O(1) lookups for the multi-selection while rendering thousands of rows.
   const selectedIdSet = useMemo(() => new Set(selectedFeatureIds), [selectedFeatureIds]);
 
+  // Defer heavy table filtering on rapid keystrokes while keeping the input live.
+  const deferredAttributeFilter = useDeferredValue(attributeFilter);
+  // Deterministic fuzzy eligibility shared between table filtering and the
+  // Identify edit admission check below so both always agree. Counts actual
+  // property cells across the active scope, stopping as soon as either cap is exceeded.
+  const attributeFuzzyEnabled = useMemo(() => {
+    let rowsInScope = 0;
+    let cellsInScope = 0;
+    for (const row of attributeRows) {
+      if (featureView === "selected" && !selectedIdSet.has(row.featureId)) continue;
+      rowsInScope += 1;
+      if (rowsInScope > ATTRIBUTE_FUZZY_MAX_ROWS) return false;
+      cellsInScope += Math.max(1, Object.keys(row.properties).length);
+      if (cellsInScope > ATTRIBUTE_FUZZY_MAX_CELLS) return false;
+    }
+    return true;
+  }, [attributeRows, featureView, selectedIdSet]);
+
   const filtered = useMemo(() => {
-    const filterLower = attributeFilter.toLowerCase();
+    const prepared = prepareAttributeFilter(deferredAttributeFilter);
     const base = attributeRows.filter(({ properties, featureId }) => {
       // "Show Selected Features" restricts the table to the current selection.
       if (featureView === "selected" && !selectedIdSet.has(featureId)) return false;
-      if (!filterLower) return true;
-      if (featureId.toLowerCase().includes(filterLower)) return true;
-      return attributeValuesMatchQuery(properties, filterLower);
+      if (!prepared.filterLower) return true;
+      return matchesAttributeQuickFilter(featureId, properties, prepared, attributeFuzzyEnabled);
     });
     return filterAttributeRowsByColumns(base, columnFilters);
-  }, [attributeFilter, attributeRows, columnFilters, featureView, selectedIdSet]);
+  }, [
+    attributeFuzzyEnabled,
+    attributeRows,
+    columnFilters,
+    deferredAttributeFilter,
+    featureView,
+    selectedIdSet,
+  ]);
 
   // Identify's Edit attributes action asks for edit mode on its layer (#2932).
   // Declared after the layer-change reset above so, when the request arrives
@@ -719,55 +748,59 @@ export function AttributeTable({
     Boolean(refresh) && layer != null && (isLocalFileRefresh || isRefreshableLayer(layer));
   const refreshStatus = layer ? refresh?.refreshStatuses[layer.id] : undefined;
   const isRefreshingLayer = refreshStatus?.type === "refreshing";
-  // An ArcGIS refresh with unsaved edits keeps the local copy rather than
-  // overwrite it, so a click would report success without fetching anything.
+  const attributeTableDrafts = useAppStore((s) => s.ui.attributeTableDrafts);
+  const outboxSnapshot = useSyncExternalStore(subscribeOutbox, getOutboxSnapshot);
+  // A refresh with unsaved edits keeps the local copy rather than overwrite it,
+  // so disable the action while any pending edits exist on this layer.
   const refreshBlockedByEdits =
-    canRefreshLayer && layer != null && arcGISLayerHasPendingEdits(layer.id);
+    canRefreshLayer &&
+    layer != null &&
+    isLayerRefreshBlockedByLiveEdits(layer, {
+      geometryEditLayerId,
+      attributeTableDrafts,
+      outboxEntries: outboxSnapshot.entries,
+    });
 
   /**
-   * Refresh a layer, then drop the row copy this table cached for a tiled
-   * vector-control layer. Its reload keeps the source unchanged, so the store
-   * sync leaves that copy in place and the table would keep showing the old
-   * rows; clearing it makes the loading effect above re-read the control.
+   * Refresh a layer through the shared layer-refresh handler (which also drops
+   * any cached row snapshot on a tiles-mode vector-control layer when the
+   * refresh succeeds, so the table re-reads the reloaded control).
    *
    * @param target - The layer to refresh.
    */
   const refreshLayerRows = async (target: GeoLibreLayer) => {
     // Re-checked here because an in-flight ArcGIS save is module state the
     // render-time check above is not subscribed to.
-    if (!refresh || arcGISLayerHasPendingEdits(target.id)) return;
-    const syncedBefore = target.connection?.lastSyncedAt;
-    await refresh.handleRefreshLayer(target);
-    if (!isVectorControlAttributeSource(target)) return;
-    const current = useAppStore.getState().layers.find((l) => l.id === target.id);
-    // The handler reports failure through the layer, not by throwing: only a
-    // new sync stamp with no error means the control actually reloaded. A
-    // failed, deduped, or skipped refresh keeps the rows the table has.
-    const synced =
-      current?.connection?.lastSyncedAt !== syncedBefore && !current?.connection?.lastError;
-    if (synced && current?.type === "vector-tiles" && current.geojson) {
-      updateLayer(target.id, { geojson: undefined });
+    if (!refresh || isLayerRefreshBlockedByLiveEdits(target)) {
+      return;
     }
+    await refresh.handleRefreshLayer(target);
   };
   useEffect(() => {
     if (attributeTableEditLayerId === null) return;
     if (layer?.id === attributeTableEditLayerId && canEnterEditMode) {
       // Clear only filters that hide the requested row; filters that already
-      // admit it are the user's to keep.
-      if (
-        selectedFeatureId !== null &&
-        !filtered.some((row) => row.featureId === selectedFeatureId)
-      ) {
+      // admit it are the user's to keep. Check live `attributeFilter` directly
+      // rather than gating on deferred `filtered` so a rapid keystroke cannot
+      // leave a hiding search intact when edit mode opens.
+      if (selectedFeatureId !== null) {
         const targetRow = attributeRows.find((row) => row.featureId === selectedFeatureId);
         if (attributeFilter) {
-          const filterLower = attributeFilter.toLowerCase();
           const admittedBySearch =
             targetRow !== undefined &&
-            (targetRow.featureId.toLowerCase().includes(filterLower) ||
-              attributeValuesMatchQuery(targetRow.properties, filterLower));
+            matchesAttributeQuickFilter(
+              targetRow.featureId,
+              targetRow.properties,
+              attributeFilter,
+              attributeFuzzyEnabled,
+            );
           if (!admittedBySearch) setAttributeFilter("");
         }
-        if (targetRow && Object.keys(columnFilters).length > 0) {
+        if (
+          targetRow &&
+          Object.keys(columnFilters).length > 0 &&
+          filterAttributeRowsByColumns([targetRow], columnFilters).length === 0
+        ) {
           setColumnFilters((prev) => {
             const next: Record<string, ColumnFilterSpec> = {};
             for (const [col, spec] of Object.entries(prev)) {
@@ -893,7 +926,7 @@ export function AttributeTable({
     attributeTableOpen,
     sortSpecs,
     sorted.length,
-    attributeFilter,
+    deferredAttributeFilter,
     columnFilters,
     isEditing,
     collapsed,

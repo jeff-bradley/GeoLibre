@@ -171,6 +171,10 @@ export function mergeEditedAiProfile(
     ...baseRest,
     ...(nextProfile.name !== prevProfile.name ? { name: nextProfile.name } : {}),
     ...(nextProfile.modelId !== prevProfile.modelId ? { modelId: nextProfile.modelId } : {}),
+    // Undefined (back to the model default) is dropped when settings are saved.
+    ...(nextProfile.reasoningEffort !== prevProfile.reasoningEffort
+      ? { reasoningEffort: nextProfile.reasoningEffort }
+      : {}),
     fieldValues: mergedFieldValues,
     ...(sortedSecretKeys.length > 0 ? { configuredSecretKeys: sortedSecretKeys } : {}),
   };
@@ -200,6 +204,9 @@ export function mergeEditedS3Connection(
   if (nextConn.profile !== prevConn.profile) merged.profile = nextConn.profile;
   if (nextConn.roleArn !== prevConn.roleArn) merged.roleArn = nextConn.roleArn;
   if (nextConn.externalId !== prevConn.externalId) merged.externalId = nextConn.externalId;
+  if (nextConn.publicUrlBase !== prevConn.publicUrlBase) {
+    merged.publicUrlBase = nextConn.publicUrlBase;
+  }
   if (nextConn.allowAmbientCustomEndpoint !== prevConn.allowAmbientCustomEndpoint) {
     if (nextConn.allowAmbientCustomEndpoint === undefined) {
       delete merged.allowAmbientCustomEndpoint;
@@ -448,13 +455,58 @@ function filterCachedSecretsForIncomingSync(
 }
 
 /**
+ * Filter cached session-only secrets before merging them onto an incoming
+ * cross-tab `storage` update in browser session-only mode. Preserves this
+ * tab's in-memory credentials across unrelated settings edits while never
+ * pairing a cached secret with a changed provider, custom AI endpoint, or S3
+ * credential identity.
+ */
+function filterSessionSecretsForIncomingSync(
+  current: DesktopSettings,
+  incoming: DesktopSettings,
+): Record<string, string> {
+  const cached = { ...splitDesktopSettingsSecrets(current).secrets };
+  const currentProfilesById = new Map(current.aiProfiles.map((profile) => [profile.id, profile]));
+  for (const profile of incoming.aiProfiles) {
+    const previousLocal = currentProfilesById.get(profile.id);
+    if (!previousLocal) continue;
+    const providerChanged = previousLocal.provider !== profile.provider;
+    const customEndpointChanged =
+      profile.provider === "custom" &&
+      (previousLocal.fieldValues.OPENAI_COMPATIBLE_BASE_URL ?? "") !==
+        (profile.fieldValues.OPENAI_COMPATIBLE_BASE_URL ?? "");
+    if (providerChanged || customEndpointChanged) {
+      for (const key of aiProfileSecretKeysForProvider(profile.provider)) {
+        delete cached[aiProfileSecretAccount(profile.id, key)];
+      }
+    }
+  }
+  const currentS3ById = new Map(current.s3Connections.map((conn) => [conn.id, conn]));
+  for (const conn of incoming.s3Connections) {
+    const previousLocal = currentS3ById.get(conn.id);
+    if (!previousLocal) continue;
+    if (
+      previousLocal.source !== conn.source ||
+      previousLocal.accessKeyId !== conn.accessKeyId ||
+      previousLocal.endpoint !== conn.endpoint
+    ) {
+      for (const field of S3_CONNECTION_SECRET_FIELDS) {
+        delete cached[s3ConnectionSecretAccount(conn.id, field)];
+      }
+    }
+  }
+  return cached;
+}
+
+/**
  * Reconcile an incoming `storage` event payload from another window with this
- * window's hydrated keychain secrets and optional group-policy UI override.
+ * window's hydrated keychain (or session-only in-memory) secrets and optional
+ * group-policy UI override.
  */
 export function reconcileIncomingDesktopSettingsSync(options: {
   current: DesktopSettings;
   incoming: DesktopSettings;
-  storageLocation: "browser" | "keychain";
+  storageLocation: "browser" | "keychain" | "session";
   persistedUiProfileBaseline: UiProfileSettings | null;
 }): {
   merged: DesktopSettings;
@@ -471,7 +523,12 @@ export function reconcileIncomingDesktopSettingsSync(options: {
             incoming.aiProfiles,
           ),
         )
-      : incoming;
+      : storageLocation === "session"
+        ? mergeDesktopSettingsSecrets(
+            incoming,
+            filterSessionSecretsForIncomingSync(current, incoming),
+          )
+        : incoming;
   let aiBaseline: DeferredAiProfilesBaseline | null = null;
   let s3Baseline: DesktopSettings["s3Connections"] | null = null;
 

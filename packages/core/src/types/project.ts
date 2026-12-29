@@ -5,6 +5,7 @@ import type { LayerType } from "./constants";
 import type {
   AttributeFormConfig,
   GeoLibreLayer,
+  LayerCapabilities,
   LayerDescriptiveMetadata,
   LayerGroup,
   LayerJoin,
@@ -20,6 +21,7 @@ import type {
   MapGridLayout,
   MapRendererKind,
   MapViewState,
+  OverviewMapConfig,
   ProjectPluginState,
   ProjectPreferences,
   SecondaryMapView,
@@ -216,6 +218,8 @@ export interface LayerLibraryEntry {
   attributeForm?: AttributeFormConfig;
   /** Popup/tooltip design to reapply. */
   popup?: LayerPopupConfig;
+  /** Explicit UI capability flags (such as `{ export: false }`) to reapply. */
+  capabilities?: LayerCapabilities;
   /** User-authored catalog metadata to reapply. */
   descriptiveMetadata?: LayerDescriptiveMetadata;
   /**
@@ -315,6 +319,8 @@ export interface GeoLibreProject {
   secondaryMapViews?: SecondaryMapView[];
   /** User-entered label for the primary pane; omitted when empty. */
   primaryMapLabel?: string;
+  /** Optional on-map overview / minimap configuration; omitted when default. */
+  overviewMap?: OverviewMapConfig;
   /**
    * Which engine draws the primary map area (issue #2217). Omitted for the
    * default 2D map, so every project written before this existed — and every

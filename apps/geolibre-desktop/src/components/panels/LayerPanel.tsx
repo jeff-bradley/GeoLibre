@@ -42,6 +42,7 @@ import { usePluginRegistry } from "../../hooks/usePlugins";
 import { useDesktopSettingsStore } from "../../hooks/useDesktopSettings";
 import { useLayoutOptions } from "../../hooks/useLayoutOptions";
 import { entryMenuOffered } from "../../lib/deployment-gates";
+import { isLayerEffectivelyVisible } from "../../lib/layer-refresh";
 import { isMobile } from "../../lib/is-mobile";
 import { masHidesDataSource } from "../../lib/mas-build";
 import { shouldSuppressNativeContextMenu } from "../../lib/webview-context-guard";
@@ -62,10 +63,14 @@ import {
   Separator,
 } from "@geolibre/ui";
 import { Folder, FolderMinus, Layers, PanelLeftOpen, X } from "lucide-react";
-import { PasteStyleDialog } from "./PasteStyleDialog";
 import { participantCanEditLayer } from "../../lib/collab-protocol";
 import type { CollaborationApi } from "../../hooks/useCollaboration";
-import { BasemapPickerDialog } from "./BasemapPickerDialog";
+import {
+  BasemapPickerDialog,
+  LazyDialogMount,
+  PasteStyleDialog,
+  WarehousePushdownDialog,
+} from "../layout/toolbar/LazyDialogs";
 import { LayerPanelPlaceSearch } from "./LayerPanelPlaceSearch";
 import { AppControlsPanel } from "./AppControlsPanel";
 import { useMapCapabilities } from "../../hooks/useMapCapabilities";
@@ -93,10 +98,7 @@ import type { LayerRefresh } from "./layer-panel/useLayerRefresh";
 import { useLayerRename } from "./layer-panel/useLayerRename";
 import { useLayerSelection } from "./layer-panel/useLayerSelection";
 import { useTimeSliderBinding } from "./layer-panel/useTimeSliderBinding";
-import {
-  WarehousePushdownDialog,
-  type WarehouseDialogSection,
-} from "./layer-panel/WarehousePushdownDialog";
+import type { WarehouseDialogSection } from "./layer-panel/WarehousePushdownDialog";
 import { setLayersPanelCollapsed } from "../../lib/layer-panel-collapse";
 import { notify } from "../../lib/notify";
 import {
@@ -922,6 +924,7 @@ export function LayerPanel({
                     commitRename={rename.commitRename}
                     cancelRename={rename.cancelRename}
                     transientRefreshStatus={refresh.refreshStatuses[layer.id]}
+                    lastReloadRequestedAt={refresh.tileReloadRequestedAt[layer.id]}
                     identifyLayerId={identifyLayerId}
                     geometryEditLayerId={geometryEditLayerId}
                     onToggleGeometryEdit={onToggleGeometryEdit}
@@ -961,7 +964,9 @@ export function LayerPanel({
       />
       <Separator />
       <LayerPanelPlaceSearch mapControllerRef={mapControllerRef} />
-      <BasemapPickerDialog open={basemapPickerOpen} onOpenChange={setBasemapPickerOpen} />
+      <LazyDialogMount open={basemapPickerOpen}>
+        <BasemapPickerDialog open={basemapPickerOpen} onOpenChange={setBasemapPickerOpen} />
+      </LazyDialogMount>
       <BackgroundAppearanceDialog
         open={backgroundAppearanceOpen}
         onOpenChange={setBackgroundAppearanceOpen}
@@ -972,40 +977,60 @@ export function LayerPanel({
         settings={refreshSettings}
         setRefreshInterval={refresh.setRefreshInterval}
         setRefreshFailurePolicy={refresh.setRefreshFailurePolicy}
-      />
-      <WarehousePushdownDialog
-        open={warehouseDialogLayer !== null}
-        layer={warehouseDialogLayer}
-        initialSection={warehouseDialog?.section}
-        refreshing={
-          warehouseDialogLayer !== null && warehouseRefreshingIds.has(warehouseDialogLayer.id)
+        refreshStatus={
+          refreshSettings.refreshSettingsLayer
+            ? refresh.refreshStatuses[refreshSettings.refreshSettingsLayer.id]
+            : undefined
         }
-        onClose={() => setWarehouseDialog(null)}
-        onRefresh={handleRefreshWarehouseLayer}
-        onApproveAutoRefresh={handleApproveWarehouseAutoRefresh}
+        lastReloadRequestedAt={
+          refreshSettings.refreshSettingsLayer
+            ? refresh.tileReloadRequestedAt[refreshSettings.refreshSettingsLayer.id]
+            : undefined
+        }
+        isLayerHidden={
+          refreshSettings.refreshSettingsLayer
+            ? !isLayerEffectivelyVisible(refreshSettings.refreshSettingsLayer, groupById)
+            : false
+        }
+        onRefreshNow={refresh.handleRefreshLayer}
       />
+      <LazyDialogMount open={warehouseDialogLayer !== null}>
+        <WarehousePushdownDialog
+          open={warehouseDialogLayer !== null}
+          layer={warehouseDialogLayer}
+          initialSection={warehouseDialog?.section}
+          refreshing={
+            warehouseDialogLayer !== null && warehouseRefreshingIds.has(warehouseDialogLayer.id)
+          }
+          onClose={() => setWarehouseDialog(null)}
+          onRefresh={handleRefreshWarehouseLayer}
+          onApproveAutoRefresh={handleApproveWarehouseAutoRefresh}
+        />
+      </LazyDialogMount>
       <LayerMetadataDialog
         metadata={metadata}
         getMap={() => mapControllerRef.current?.getMap() ?? undefined}
       />
       <RemoveLayerDialog layer={layerPendingRemoval} onClose={() => setLayerPendingRemoval(null)} />
-      <PasteStyleDialog
-        open={pasteStyleLayerId !== null}
-        onOpenChange={(open) => {
-          if (!open) setPasteStyleLayerId(null);
-        }}
-        onApply={(imported) => {
-          if (!pasteStyleLayerId) return;
-          const latest = useAppStore
-            .getState()
-            .layers.find((candidate) => candidate.id === pasteStyleLayerId);
-          // Removed while the box was open — the dialog closes rather than styling a layer that is
-          // no longer there.
-          if (!latest) return;
-          updateLayer(pasteStyleLayerId, { style: imported.apply(latest.style) });
-          actions.noteImportedStyle(pasteStyleLayerId, imported.warnings);
-        }}
-      />
+      <LazyDialogMount open={pasteStyleLayerId !== null}>
+        <PasteStyleDialog
+          open={pasteStyleLayerId !== null}
+          onOpenChange={(open) => {
+            if (!open) setPasteStyleLayerId(null);
+          }}
+          onApply={(imported) => {
+            if (!pasteStyleLayerId) return;
+            const latest = useAppStore
+              .getState()
+              .layers.find((candidate) => candidate.id === pasteStyleLayerId);
+            // Removed while the box was open — the dialog closes rather than styling a layer that is
+            // no longer there.
+            if (!latest) return;
+            updateLayer(pasteStyleLayerId, { style: imported.apply(latest.style) });
+            actions.noteImportedStyle(pasteStyleLayerId, imported.warnings);
+          }}
+        />
+      </LazyDialogMount>
     </aside>
   );
 }

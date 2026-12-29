@@ -1,6 +1,5 @@
-import bbox from "@turf/bbox";
 import centroid from "@turf/centroid";
-import { featureCollection, polygon as turfPolygon } from "@turf/helpers";
+import { feature as turfFeature, featureCollection } from "@turf/helpers";
 import type { Feature, FeatureCollection, Geometry, MultiPolygon, Polygon } from "geojson";
 import {
   geodesicDistance,
@@ -11,10 +10,11 @@ import {
 } from "@geolibre/core/geodesic";
 import { UnitSphereKdTree, chordSqToCentralAngle } from "./spatial-index";
 import {
-  computeGeoArrowBBox,
+  antimeridianAwareBbox,
   getActiveEllipsoid,
   getActiveMeanRadiusMeters,
-  horizontalBbox,
+  partLongitudeIntervals,
+  shortestLongitudeExtent,
   type GeoLibreLayer,
 } from "@geolibre/core/worker-safe";
 import {
@@ -27,6 +27,7 @@ import {
   materializeSourceFeatures,
   readGeoArrowNumericColumn,
   resolveLayerVectorSource,
+  partTurns,
   type LayerVectorSource,
 } from "./geoarrow-input";
 import type {
@@ -77,6 +78,14 @@ function activeMeanRadiusKm(): number {
   return getActiveMeanRadiusMeters() / 1000;
 }
 
+/**
+ * Kilometres per degree of latitude on the project's active body, on the same
+ * sphere the haversine helper uses.
+ */
+function kmPerDegreeLat(): number {
+  return (activeMeanRadiusKm() * Math.PI) / 180;
+}
+
 const WEIGHTS_TYPE_OPTIONS = [
   { value: "knn", label: "K nearest neighbors" },
   { value: "distance", label: "Distance band" },
@@ -98,6 +107,45 @@ function haversineKm(lon1: number, lat1: number, lon2: number, lat2: number): nu
   return 2 * activeMeanRadiusKm() * Math.asin(Math.min(1, Math.sqrt(a)));
 }
 
+/**
+ * Change the longitudes in place to lie on the shortest arc that holds them
+ * all, so points on both sides of ±180° lie next to each other in a grid. The
+ * arc may end past 180°. Points that don't get closer that way keep their
+ * longitude.
+ */
+function joinAcrossAntimeridian(points: Array<{ lon: number }>): void {
+  const arc = shortestLongitudeExtent(points.map(({ lon }): [number, number] => [lon, lon]));
+  if (!arc) return;
+  for (const point of points) {
+    // The margin keeps a point at the start of the arc there when rounding puts it just before.
+    point.lon -= 360 * Math.floor((point.lon - arc[0] + 1e-9) / 360);
+  }
+}
+
+/** A grid cell with its longitudes within ±180°, in two parts if it lies across it. */
+function cellGeometry(
+  west: number,
+  south: number,
+  east: number,
+  north: number,
+): Polygon | MultiPolygon {
+  const ring = (from: number, to: number) => [
+    [
+      [from, south],
+      [to, south],
+      [to, north],
+      [from, north],
+      [from, south],
+    ],
+  ];
+  const turn = 360 * Math.floor((west + 180) / 360);
+  // Just below 180° the sum above rounds up to a full turn.
+  const start = Math.max(-180, west - turn);
+  const end = east - turn;
+  if (end <= 180) return { type: "Polygon", coordinates: ring(start, end) };
+  return { type: "MultiPolygon", coordinates: [ring(start, 180), ring(-180, end - 360)] };
+}
+
 /** Standard-normal CDF via an Abramowitz-Stegun erf approximation. */
 function normalCdf(z: number): number {
   const t = 1 / (1 + (0.3275911 * Math.abs(z)) / Math.SQRT2);
@@ -116,18 +164,45 @@ function twoSidedP(z: number): number {
 }
 
 /**
+ * Relative spread of equal values that were computed in different ways: 0.3 and 0.1 + 0.2.
+ * It reaches 1 at about 5.6e14, so whole numbers up to there always stay different.
+ */
+const EQUAL_VALUES_TOLERANCE = 8 * Number.EPSILON;
+
+/**
+ * Whether the values are all equal, apart from a few rounding steps. True when
+ * there are none.
+ *
+ * Their variance does not tell: the mean of a hundred values of 0.1 is not 0.1
+ * but 0.09999999999999998, so each of them is one (tiny) standard deviation above
+ * it, and all of them come out as a hot spot.
+ */
+function allEqual(values: ArrayLike<number>): boolean {
+  let min = Infinity;
+  let max = -Infinity;
+  for (let i = 0; i < values.length; i++) {
+    if (values[i] < min) min = values[i];
+    if (values[i] > max) max = values[i];
+  }
+  return max - min <= EQUAL_VALUES_TOLERANCE * Math.max(Math.abs(min), Math.abs(max));
+}
+
+/**
  * Area-weighted centroid of a polygon or multipolygon in lon/lat, holes
  * subtracted: the planar centroid GeoDa and PySAL use. Null when the area is
  * zero. Turf's `centroid` is the mean of the vertices, which a finely drawn
  * stretch of boundary pulls toward itself: kilometres off for an irregular
  * municipality, sometimes outside it, so its neighbors would be the wrong ones.
+ * Parts on both sides of ±180° count as next to each other, not as on opposite
+ * sides of the map, which would put the centroid near 0°.
  */
 function polygonCentroid(geometry: Polygon | MultiPolygon): [number, number] | null {
   const polygons = geometry.type === "Polygon" ? [geometry.coordinates] : geometry.coordinates;
+  const turns = polygons.length > 1 ? partTurns(partLongitudeIntervals(geometry)) : null;
   let totalArea = 0;
   let weightedX = 0;
   let weightedY = 0;
-  for (const rings of polygons) {
+  for (const [part, rings] of polygons.entries()) {
     // Each part sums relative to its own first vertex, which keeps precision for
     // small parts: raw lon/lat products round away most of their area.
     const [originX, originY] = rings[0][0];
@@ -159,11 +234,12 @@ function polygonCentroid(geometry: Polygon | MultiPolygon): [number, number] | n
     });
     // Parts combine by area: a part's area times its centroid, back in lon/lat.
     totalArea += signedArea;
-    weightedX += originX * signedArea + sumX;
+    weightedX += (originX + (turns?.[part] ?? 0)) * signedArea + sumX;
     weightedY += originY * signedArea + sumY;
   }
   if (!(Math.abs(totalArea) > 0)) return null;
-  const point: [number, number] = [weightedX / totalArea, weightedY / totalArea];
+  const lon = weightedX / totalArea;
+  const point: [number, number] = [turns && lon > 180 ? lon - 360 : lon, weightedY / totalArea];
   return Number.isFinite(point[0]) && Number.isFinite(point[1]) ? point : null;
 }
 
@@ -540,6 +616,36 @@ function readWeightsParams(ctx: ProcessingContext): {
   return { type, k, threshold, permutations };
 }
 
+// -- permutation tests -------------------------------------------------------
+
+/**
+ * Largest gap between two permuted Moran's I values that still counts as equal.
+ * I is dimensionless (products of deviations over their mean square), so one
+ * absolute tolerance serves every field, and rounding in the sums stays far below
+ * it. A value this close to the mean has an I of 0 in practice, so it ties too.
+ * Otherwise the sign of the rounding error would pick the side of each permutation.
+ */
+const PERMUTATION_TIE_TOLERANCE = 1e-9;
+
+/**
+ * Pseudo p value of an observed statistic: the share of permutations that are at
+ * least as large, or at least as small, whichever are fewer.
+ *
+ * A permutation that gives the observed value again counts on both sides. With
+ * counts or 0/1 data most of them do, and leaving them out of the lower tail
+ * would give the most ordinary value the smallest p there is.
+ */
+function permutationPValue(observed: number, permutations: number, permuted: () => number): number {
+  let atLeast = 0;
+  let atMost = 0;
+  for (let p = 0; p < permutations; p++) {
+    const value = permuted();
+    if (value >= observed - PERMUTATION_TIE_TOLERANCE) atLeast++;
+    if (value <= observed + PERMUTATION_TIE_TOLERANCE) atMost++;
+  }
+  return (Math.min(atLeast, atMost) + 1) / (permutations + 1);
+}
+
 // -- Global Moran's I --------------------------------------------------------
 
 export const globalMoransITool: ProcessingAlgorithm = {
@@ -586,7 +692,7 @@ export const globalMoransITool: ProcessingAlgorithm = {
     const mean = sample.values.reduce((a, b) => a + b, 0) / n;
     const z = sample.values.map((v) => v - mean);
     const m2 = z.reduce((acc, zi) => acc + zi * zi, 0);
-    if (m2 === 0) {
+    if (allEqual(sample.values) || m2 === 0) {
       ctx.log("Error: the value field is constant; Moran's I is undefined.");
       return;
     }
@@ -618,15 +724,11 @@ export const globalMoransITool: ProcessingAlgorithm = {
     // Standard (unconditional) permutation test: freely shuffle all values and
     // recompute I. (The conditional variant — holding z_i fixed — is used for
     // the per-feature local statistic below.)
-    let ge = 0;
     const permValues = z.slice();
-    for (let p = 0; p < permutations; p++) {
+    const pSim = permutationPValue(observed, permutations, () => {
       shuffle(permValues);
-      if (moran(permValues) >= observed) ge++;
-    }
-    let larger = ge;
-    if (permutations - larger < larger) larger = permutations - larger;
-    const pSim = (larger + 1) / (permutations + 1);
+      return moran(permValues);
+    });
     const pattern =
       pSim > 0.05
         ? "no significant spatial autocorrelation"
@@ -695,7 +797,7 @@ export const localMoransITool: ProcessingAlgorithm = {
     const mean = sample.values.reduce((a, b) => a + b, 0) / n;
     const z = sample.values.map((v) => v - mean);
     const m2 = z.reduce((acc, zi) => acc + zi * zi, 0) / n;
-    if (m2 === 0) {
+    if (allEqual(sample.values) || m2 === 0) {
       ctx.log("Error: the value field is constant; LISA is undefined.");
       return;
     }
@@ -723,9 +825,8 @@ export const localMoransITool: ProcessingAlgorithm = {
       // Conditional permutation of the neighbor set.
       pool.length = 0;
       for (let j = 0; j < n; j++) if (j !== i) pool.push(j);
-      let ge = 0;
       const deg = nb.length;
-      for (let p = 0; p < permutations; p++) {
+      const pSim = permutationPValue(localI, permutations, () => {
         // Partial Fisher-Yates: draw `deg` indices from the pool.
         let permLagSum = 0;
         for (let s = 0; s < deg; s++) {
@@ -733,12 +834,8 @@ export const localMoransITool: ProcessingAlgorithm = {
           [pool[s], pool[r]] = [pool[r], pool[s]];
           permLagSum += z[pool[s]];
         }
-        const permI = (z[i] / m2) * (permLagSum / deg);
-        if (permI >= localI) ge++;
-      }
-      let larger = ge;
-      if (permutations - larger < larger) larger = permutations - larger;
-      const pSim = (larger + 1) / (permutations + 1);
+        return (z[i] / m2) * (permLagSum / deg);
+      });
 
       const quadrant = z[i] > 0 ? (lag > 0 ? 1 : 4) : lag > 0 ? 2 : 3;
       const isSig = pSim <= 0.05;
@@ -813,7 +910,7 @@ export const getisOrdTool: ProcessingAlgorithm = {
     const mean = x.reduce((a, b) => a + b, 0) / n;
     const variance = x.reduce((acc, v) => acc + (v - mean) ** 2, 0) / n;
     const s = Math.sqrt(variance);
-    if (s === 0) {
+    if (allEqual(x) || s === 0) {
       ctx.log("Error: the value field is constant; Gi* is undefined.");
       return;
     }
@@ -912,11 +1009,18 @@ export const averageNearestNeighborTool: ProcessingAlgorithm = {
 
     // Study area = bounding-box area (m²) of the input extent, over the features
     // measured above, so one left out by `featureCoords` cannot stretch it.
-    const extentBox = source.geoarrow
-      ? geoArrowSubsetBBox(source.geoarrow, locatedIndices)
-      : horizontalBbox(
-          bbox(featureCollection(locatedIndices.map((i) => source.geojson!.features[i]))),
-        );
+    // A layer on both sides of ±180° gets the box across it, not one around the
+    // globe, which would make any points look clustered.
+    let extentBox = source.geoarrow ? geoArrowSubsetBBox(source.geoarrow, locatedIndices) : null;
+    if (!extentBox || extentBox[2] - extentBox[0] > 180) {
+      extentBox = antimeridianAwareBbox(
+        featureCollection(
+          source.geojson
+            ? locatedIndices.map((i) => source.geojson!.features[i])
+            : materializeSourceFeatures(source, locatedIndices),
+        ),
+      );
+    }
     if (!extentBox) {
       ctx.log("Error: the layer has no usable extent.");
       return;
@@ -1053,25 +1157,40 @@ export const kernelDensityTool: ProcessingAlgorithm = {
       return;
     }
 
-    // Build a grid over the point extent, padded by one bandwidth so the
-    // kernel tails near the edges are represented.
-    const extentBox = source.geoarrow
-      ? computeGeoArrowBBox(source.geoarrow)
-      : horizontalBbox(bbox(source.geojson!));
-    if (!extentBox) {
-      ctx.log("Error: the layer has no usable extent.");
-      return;
+    joinAcrossAntimeridian(points);
+
+    // Build a grid over the extent of the points used, so one left out above
+    // cannot stretch it, padded by one bandwidth so the kernel tails near the
+    // edges are represented.
+    let west = Infinity;
+    let south = Infinity;
+    let east = -Infinity;
+    let north = -Infinity;
+    for (const { lon, lat } of points) {
+      if (lon < west) west = lon;
+      if (lon > east) east = lon;
+      if (lat < south) south = lat;
+      if (lat > north) north = lat;
     }
-    const [west, south, east, north] = extentBox;
-    const midLat = (south + north) / 2;
-    const kmPerDegLat = 111.32;
-    const kmPerDegLon = 111.32 * Math.cos((midLat * Math.PI) / 180) || 1e-6;
-    const padLon = bandwidth / kmPerDegLon;
+    const toRad = Math.PI / 180;
+    const kmPerDegLat = kmPerDegreeLat();
     const padLat = bandwidth / kmPerDegLat;
+    // A circle spans the most degrees of longitude around the point nearest a
+    // pole: asin(sin r / cos lat) to each side, or all of them once it holds the
+    // pole.
+    const poleward = Math.max(Math.abs(south), Math.abs(north));
+    const padLon =
+      poleward + padLat < 90
+        ? Math.asin(Math.min(1, Math.sin(padLat * toRad) / Math.cos(poleward * toRad))) / toRad
+        : 180;
     const minLon = west - padLon;
-    const maxLon = east + padLon;
-    const minLat = south - padLat;
-    const maxLat = north + padLat;
+    const maxLon = Math.min(east + padLon, minLon + 360);
+    const minLat = Math.max(south - padLat, -90);
+    const maxLat = Math.min(north + padLat, 90);
+    // Every row has the width a cell takes at the grid's middle latitude, so cells
+    // are narrower on the ground toward a pole. That latitude stays below 90° even
+    // for a point on a pole, so the width is finite.
+    const kmPerDegLon = kmPerDegLat * Math.cos(((minLat + maxLat) / 2) * toRad);
     const cellLon = cellSize / kmPerDegLon;
     const cellLat = cellSize / kmPerDegLat;
     const cols = Math.max(1, Math.ceil((maxLon - minLon) / cellLon));
@@ -1092,11 +1211,12 @@ export const kernelDensityTool: ProcessingAlgorithm = {
     let maxDensity = 0;
     for (let r = 0; r < rows; r++) {
       const cellSouth = minLat + r * cellLat;
-      const cellNorth = cellSouth + cellLat;
+      const cellNorth = Math.min(cellSouth + cellLat, 90);
       const centerLat = (cellSouth + cellNorth) / 2;
       for (let c = 0; c < cols; c++) {
         const cellWest = minLon + c * cellLon;
-        const cellEast = cellWest + cellLon;
+        // A grid around a pole ends where it began, not on top of its first column.
+        const cellEast = Math.min(cellWest + cellLon, minLon + 360);
         const centerLon = (cellWest + cellEast) / 2;
         let density = 0;
         for (const point of points) {
@@ -1108,18 +1228,7 @@ export const kernelDensityTool: ProcessingAlgorithm = {
         if (density <= 0) continue;
         if (density > maxDensity) maxDensity = density;
         cells.push(
-          turfPolygon(
-            [
-              [
-                [cellWest, cellSouth],
-                [cellEast, cellSouth],
-                [cellEast, cellNorth],
-                [cellWest, cellNorth],
-                [cellWest, cellSouth],
-              ],
-            ],
-            { density },
-          ),
+          turfFeature(cellGeometry(cellWest, cellSouth, cellEast, cellNorth), { density }),
         );
       }
     }
@@ -1128,11 +1237,14 @@ export const kernelDensityTool: ProcessingAlgorithm = {
       ctx.log("No density produced — every cell is empty. Increase the bandwidth.");
       return;
     }
-    // Add a normalized 0..1 density for easy styling.
+    // Add a normalized 0..1 density for easy styling. It comes from the unrounded
+    // density, which keeps significant digits rather than decimals: a density per
+    // km² gets tiny as the bandwidth grows (1e-6 for one point at 1000 km), so a
+    // fixed number of decimals would leave a few steps, or 0.
     for (const cell of cells) {
       const props = cell.properties as Record<string, number>;
-      props.density = Number(props.density.toFixed(6));
       props.density_norm = Number((props.density / maxDensity).toFixed(6));
+      props.density = Number(props.density.toPrecision(6));
     }
 
     ctx.log(
@@ -1258,6 +1370,51 @@ interface MannKendall {
   tau: number;
   z: number;
   p: number;
+}
+
+/**
+ * Largest gap between two Gi* z-scores that still counts as equal. A cell that is
+ * just as hot in two steps gets the same z-score, but the sums behind it round
+ * differently when the other events lie in other cells. That noise stays below 1e-11
+ * in the largest cube. A wider gap would hide real rises next to one very large weight,
+ * which makes all z-scores close to each other.
+ */
+const Z_SCORE_TIE_TOLERANCE = 1e-11;
+
+/**
+ * The rank of each value, from 0. Values share a rank when they are at most
+ * `tolerance` (an absolute difference) above the lowest value with that rank.
+ */
+function denseRanks(values: number[], tolerance: number): number[] {
+  const order = values.map((_, index) => index).sort((a, b) => values[a] - values[b]);
+  const ranks = new Array<number>(values.length).fill(0);
+  let rank = 0;
+  let lowest = values[order[0]];
+  for (const index of order) {
+    if (values[index] - lowest > tolerance) {
+      rank++;
+      lowest = values[index];
+    }
+    ranks[index] = rank;
+  }
+  return ranks;
+}
+
+/**
+ * Sum of `term(value)` over the values, with Kahan's compensation. A plain sum
+ * loses a little with every addition: over a hundred thousand cells that is
+ * enough to move a Gi* z-score by more than {@link Z_SCORE_TIE_TOLERANCE}.
+ */
+function compensatedSum(values: ArrayLike<number>, term: (value: number) => number): number {
+  let sum = 0;
+  let lost = 0;
+  for (let i = 0; i < values.length; i++) {
+    const next = term(values[i]) - lost;
+    const total = sum + next;
+    lost = total - sum - next;
+    sum = total;
+  }
+  return sum;
 }
 
 /**
@@ -1532,6 +1689,8 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
       return;
     }
 
+    joinAcrossAntimeridian(events);
+
     // Spatial extent → fishnet dimensions (km→degrees via the mid-latitude).
     let minLon = Infinity;
     let minLat = Infinity;
@@ -1558,8 +1717,8 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
       return;
     }
     const midLat = (minLat + maxLat) / 2;
-    const kmPerDegLat = 111.32;
-    const kmPerDegLon = 111.32 * Math.cos((midLat * Math.PI) / 180) || 1e-6;
+    const kmPerDegLat = kmPerDegreeLat();
+    const kmPerDegLon = kmPerDegLat * Math.cos((midLat * Math.PI) / 180) || 1e-6;
     const cellLon = cellSizeKm / kmPerDegLon;
     const cellLat = cellSizeKm / kmPerDegLat;
     const cols = Math.max(1, Math.ceil((maxLon - minLon) / cellLon));
@@ -1604,6 +1763,11 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
 
     // Aggregate events into the cube: cube[step][cell] = summed count/weight.
     const cube: Float64Array[] = Array.from({ length: timeSteps }, () => new Float64Array(nCells));
+    // How far rounding can put each of these totals from the true one.
+    const rounding: Float64Array[] = Array.from(
+      { length: timeSteps },
+      () => new Float64Array(nCells),
+    );
     const cellTotal = new Float64Array(nCells);
     // Presence is tracked separately from the summed weight: with a signed
     // weight field (a delta, an anomaly) a cell's events can sum to zero or a
@@ -1615,23 +1779,43 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
       const row = Math.min(rows - 1, Math.max(0, Math.floor((e.lat - minLat) / cellLat)));
       const cell = row * cols + col;
       const step = Math.min(timeSteps - 1, Math.max(0, Math.floor((e.time - minTime) / stepMs)));
-      cube[step][cell] += e.weight;
+      const before = cube[step][cell];
+      const after = before + e.weight;
+      cube[step][cell] = after;
+      // A weight is rounded when it is read, and a sum when it is stored, except that
+      // adding to 0 is exact. Each step is off by at most half a unit in the last place.
+      const rounded = Math.abs(e.weight) + (before === 0 ? 0 : Math.abs(after));
+      rounding[step][cell] += (Number.EPSILON / 2) * rounded;
       cellTotal[cell] += e.weight;
       cellHasEvent[cell] = 1;
     }
 
     // Queen-contiguity neighbor offsets on the fishnet (self added in the loop).
     const gi = Array.from({ length: timeSteps }, () => new Float64Array(nCells));
+    // How far the rounding of the totals can move the z-scores of a cell.
+    const zRounding = new Float64Array(nCells);
     for (let s = 0; s < timeSteps; s++) {
       const slice = cube[s];
+      // Constant slice (e.g. all empty) → z = 0 everywhere. It is constant when one
+      // number is within the rounding of every total.
+      let low = -Infinity;
+      let high = Infinity;
+      let largest = 0;
+      for (let i = 0; i < nCells; i++) {
+        largest = Math.max(largest, rounding[s][i]);
+        low = Math.max(low, slice[i] - rounding[s][i]);
+        high = Math.min(high, slice[i] + rounding[s][i]);
+      }
+      if (low <= high) continue;
+      // Gi* doesn't change when all values shift by the same number. Around 0 the sums
+      // below lose nothing when the values are large and close together. The subtraction
+      // itself rounds by a share of the range of the values, which is far below a tie.
+      const shift = slice[0];
+      for (let i = 0; i < nCells; i++) slice[i] -= shift;
       // Gi* uses every cell in the study area, so mean/std cover empty cells too.
-      let sum = 0;
-      for (let i = 0; i < nCells; i++) sum += slice[i];
-      const mean = sum / nCells;
-      let sq = 0;
-      for (let i = 0; i < nCells; i++) sq += (slice[i] - mean) ** 2;
-      const std = Math.sqrt(sq / nCells);
-      if (std === 0) continue; // constant slice (e.g. all empty) → z = 0 everywhere
+      const mean = compensatedSum(slice, (value) => value) / nCells;
+      const std = Math.sqrt(compensatedSum(slice, (value) => (value - mean) ** 2) / nCells);
+      if (std === 0) continue; // the squares of tiny weights can underflow to 0
       for (let row = 0; row < rows; row++) {
         for (let col = 0; col < cols; col++) {
           const i = row * cols + col;
@@ -1648,7 +1832,13 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
             }
           }
           const denom = std * Math.sqrt((nCells * w - w * w) / (nCells - 1));
-          gi[s][i] = denom > 0 ? (localSum - mean * w) / denom : 0;
+          if (!(denom > 0)) continue;
+          const z = (localSum - mean * w) / denom;
+          gi[s][i] = z;
+          // The local sum and the mean of w cells can each be off by w times the largest
+          // rounding, and the standard deviation by that rounding.
+          const error = (2 * w * largest) / denom + (Math.abs(z) * largest) / std;
+          zRounding[i] = Math.max(zRounding[i], error);
         }
       }
     }
@@ -1663,35 +1853,27 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
         if (!cellHasEvent[i]) continue;
         const zSeries: number[] = [];
         for (let s = 0; s < timeSteps; s++) zSeries.push(gi[s][i]);
-        const mk = mannKendall(zSeries);
+        // Both of two z-scores can be off.
+        const tolerance = Math.max(Z_SCORE_TIE_TOLERANCE, 2 * zRounding[i]);
+        const mk = mannKendall(denseRanks(zSeries, tolerance));
         const { pattern, bin } = emergingPattern(zSeries, crit, mk, alpha);
         patternCounts.set(pattern, (patternCounts.get(pattern) ?? 0) + 1);
         const cellWest = minLon + col * cellLon;
-        const cellEast = cellWest + cellLon;
+        // Near a pole a cell can come out wider than a full turn.
+        const cellEast = Math.min(cellWest + cellLon, minLon + 360);
         const cellSouth = minLat + row * cellLat;
-        const cellNorth = cellSouth + cellLat;
+        const cellNorth = Math.min(cellSouth + cellLat, 90);
         cells.push(
-          turfPolygon(
-            [
-              [
-                [cellWest, cellSouth],
-                [cellEast, cellSouth],
-                [cellEast, cellNorth],
-                [cellWest, cellNorth],
-                [cellWest, cellSouth],
-              ],
-            ],
-            {
-              pattern,
-              pattern_bin: bin,
-              total: Number(cellTotal[i].toFixed(4)),
-              time_steps: timeSteps,
-              mk_tau: Number(mk.tau.toFixed(4)),
-              mk_z: Number(mk.z.toFixed(4)),
-              mk_p: Number(mk.p.toFixed(4)),
-              final_gi_z: Number(zSeries[timeSteps - 1].toFixed(4)),
-            },
-          ),
+          turfFeature(cellGeometry(cellWest, cellSouth, cellEast, cellNorth), {
+            pattern,
+            pattern_bin: bin,
+            total: Number(cellTotal[i].toFixed(4)),
+            time_steps: timeSteps,
+            mk_tau: Number(mk.tau.toFixed(4)),
+            mk_z: Number(mk.z.toFixed(4)),
+            mk_p: Number(mk.p.toFixed(4)),
+            final_gi_z: Number(zSeries[timeSteps - 1].toFixed(4)),
+          }),
         );
       }
     }
@@ -1825,7 +2007,7 @@ export function normalizeFieldValues(
     const variance = present.reduce((acc, value) => acc + (value - mean) ** 2, 0) / n;
     const sd = Math.sqrt(variance);
     normalized =
-      sd === 0
+      allEqual(present) || sd === 0
         ? values.map((value) => (value === null ? null : 0.5))
         : values.map((value) => (value === null ? null : normalCdf((value - mean) / sd)));
   } else {
@@ -1839,10 +2021,9 @@ export function normalizeFieldValues(
       if (value < min) min = value;
       if (value > max) max = value;
     }
-    normalized =
-      max === min
-        ? values.map((value) => (value === null ? null : 0.5))
-        : values.map((value) => (value === null ? null : (value - min) / (max - min)));
+    normalized = allEqual(present)
+      ? values.map((value) => (value === null ? null : 0.5))
+      : values.map((value) => (value === null ? null : (value - min) / (max - min)));
   }
   if (direction === "lower") {
     return normalized.map((value) => (value === null ? null : 1 - value));

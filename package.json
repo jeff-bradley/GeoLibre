@@ -1,6 +1,6 @@
 {
   "name": "geolibre",
-  "version": "3.14.0",
+  "version": "3.16.0",
   "private": true,
   "description": "GeoLibre: a free and open-source, lightweight, cloud-native GIS platform for visualizing, exploring, and analyzing geospatial data. It runs in the web browser, on the desktop, on mobile, and inside Jupyter notebooks, all while keeping your data local and private",
   "workspaces": [
@@ -55,7 +55,8 @@
     "typecheck:fast": "npm run build -w @geolibre/embed && tsc -b apps/geolibre-desktop --noEmit",
     "ci:web": "npm run lint && npm run check:shared-deps && npm run i18n:tools:check && npm run gallery:check && npm run plugins:docs:check && npm run typecheck:fast && npm run typecheck:tests && npm run test:frontend",
     "ci": "npm run lint && npm run check:shared-deps && npm run ci:frontend && npm run typecheck:tests && npm run ci:backend && npm run check:rust",
-    "ci:frontend": "npm run i18n:tools:check && npm run gallery:check && npm run plugins:docs:check && npm run build && npm run test:frontend:coverage && npm run check:untested-modules && npm run test:worker",
+    "ci:frontend": "npm run ci:build && npm run test:frontend:coverage && npm run check:untested-modules",
+    "ci:build": "npm run i18n:tools:check && npm run gallery:check && npm run plugins:docs:check && npm run build && npm run test:worker",
     "ci:backend": "npm run test:backend:coverage && npm run test:server-api:coverage && npm run test:docker",
     "tauri": "npm run tauri -w geolibre-desktop",
     "tauri:dev": "npm run tauri dev -w geolibre-desktop",
@@ -72,7 +73,8 @@
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
-    "@playwright/test": "^1.66.0",
+    "@bcoe/v8-coverage": "^1.0.2",
+    "@playwright/test": "^1.66.1",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
     "@types/node": "^26.6.12",
@@ -84,11 +86,11 @@
     "fflate": "^0.8.4",
     "happy-dom": "^21.0.4",
     "linkedom": "^0.18.15",
-    "oxlint": "1.97.0",
-    "oxlint-tsgolint": "7.0.2009",
-    "terrio-crs": "0.3.3",
-    "tsx": "^4.23.15",
-    "typescript-eslint": "^8.75.0"
+    "oxlint": "1.99.0",
+    "oxlint-tsgolint": "7.1.2000",
+    "terrio-crs": "0.5.0",
+    "tsx": "^4.23.16",
+    "typescript-eslint": "^8.77.0"
   },
   "overrides": {
     "@deck.gl/geo-layers": {
@@ -100,7 +102,7 @@
     "@loaders.gl/compression": {
       "fflate": "^0.8.3"
     },
-    "@maplibre/maplibre-gl-style-spec": "27.2.0",
+    "@maplibre/maplibre-gl-style-spec": "27.7.0",
     "@typescript-eslint/typescript-estree": {
       "minimatch": "^11.0.5"
     },
@@ -116,7 +118,7 @@
       ".": "^2.0.2",
       "minimatch": "^11.0.5"
     },
-    "maplibre-gl": "6.22.0",
+    "maplibre-gl": "6.23.1",
     "miniflare": {
       "undici": "^7.29.0",
       "ws": "^8.23.0"
@@ -125,7 +127,7 @@
     "texture-compressor": {
       "image-size": "^2.0.4"
     },
-    "three": "^0.187.0",
+    "three": "^0.188.0",
     "uuid": "^14.0.0",
     "workbox-build": {
       "glob": "^14.0.4"
@@ -136,6 +138,7 @@
   },
   "allowScripts": {
     "@google/genai": true,
+    "browser-tabs-lock": false,
     "core-js": true,
     "esbuild": true,
     "protobufjs": true,

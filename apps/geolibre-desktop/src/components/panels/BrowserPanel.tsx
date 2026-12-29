@@ -3,7 +3,6 @@ import {
   parseLayerLibrary,
   planLayerLibraryAdd,
   serializeLayerLibrary,
-  unresolvedLayerLibraryJoins,
   useAppStore,
   type GeoLibreLayer,
 } from "@geolibre/core";
@@ -46,7 +45,7 @@ import { isScopeReauthCancelledError } from "../../lib/local-archive-reauth";
 import { notify } from "../../lib/notify";
 import { addFavorite, isFavoritableKind, removeFavorite } from "../../lib/browser-favorites";
 import { createAppAPI } from "../../hooks/usePlugins";
-import { restoreLibraryLayer } from "../../lib/restore-library-layer";
+import { addLayerFromLibraryEntry } from "../../lib/add-library-layer";
 import { useBrowserTree } from "../../hooks/useBrowserTree";
 import {
   augmentArcGISServices,
@@ -124,6 +123,7 @@ interface BrowserPanelProps {
 /** The section nodes are expanded by default so their contents are visible. */
 const DEFAULT_EXPANDED = new Set([
   "section:favorites",
+  "section:shared-layers",
   "section:my-data",
   "section:services",
   "section:recent",
@@ -621,26 +621,18 @@ export function BrowserPanel({
         id: createLayerLibraryEntryId(),
       });
       if (plan.kind === "layer") {
-        // Re-add exactly like a project load does: put the layer record in the
-        // store so MapController.syncLayers builds its map output, then run the
-        // owning plugin's restore pass when the layer is control-painted (that
-        // pass, not the store sync, is what draws those layers). Held under the
-        // busy flag so a second click during the add cannot duplicate the layer.
-        // Note the flag only covers dispatching the restore, not the re-ingest
-        // that follows: see `restoreLibraryLayer` on why four of the five passes
-        // cannot be awaited to completion.
+        // Re-add via the shared helper (also used by `app.addLayerFromLibrary`):
+        // put the layer record in the store so MapController.syncLayers builds
+        // its map output, then run the owning plugin's restore pass when the
+        // layer is control-painted. Held under the busy flag so a second click
+        // during the add cannot duplicate the layer.
         beginBusy(node.id);
         try {
-          // A saved join points at another layer by its project-local id, so it
-          // only resolves when that layer is present here. Checked before the add
-          // so the layer's own id cannot count as a match, and reported because
-          // the join engine drops an unresolved join silently.
-          const unresolvedJoins = unresolvedLayerLibraryJoins(
+          const { unresolvedJoins } = await addLayerFromLibraryEntry(
             entry,
-            useAppStore.getState().layers.map((l) => l.id),
+            createAppAPI(mapControllerRef),
+            { method: "BrowserPanel" },
           );
-          addLayer(plan.layer);
-          await restoreLibraryLayer(plan.layer, createAppAPI(mapControllerRef));
           if (unresolvedJoins.length > 0) {
             setError(
               t("browser.libraryLayerJoinsUnresolved", {
@@ -671,8 +663,15 @@ export function BrowserPanel({
         // found among the newly-added ids by matching the path this add used.
         // That stays correct if an unrelated layer lands concurrently, and
         // patches nothing rather than the wrong layer if none matches.
+        const requestProjectGen = useAppStore.getState().projectGeneration;
         const idsBefore = new Set(useAppStore.getState().layers.map((l) => l.id));
         const addError = await onAddFilePath(plan.path);
+        // If the user switched projects while the file was loading, the import
+        // was discarded; do not patch any layer in the new project or surface a
+        // stale configuration warning.
+        if (useAppStore.getState().projectGeneration !== requestProjectGen) {
+          return;
+        }
         if (addError) {
           setError(addError);
         } else {
@@ -717,8 +716,10 @@ export function BrowserPanel({
       // the vector/raster/MBTiles store add-paths); it resolves to an error
       // message or null, surfaced inline like the recent-project open.
       beginBusy(node.id);
+      const requestProjectGen = useAppStore.getState().projectGeneration;
       try {
         const addError = await onAddFilePath(node.path);
+        if (useAppStore.getState().projectGeneration !== requestProjectGen) return;
         if (addError) setError(addError);
       } finally {
         endBusy();

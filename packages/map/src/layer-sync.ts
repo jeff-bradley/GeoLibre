@@ -12,11 +12,13 @@ import type * as maplibregl from "maplibre-gl";
 import { unregisterPMTilesArchive } from "./pmtiles-archive";
 import { unregisterGeoJsonVtSource } from "./geojson-vt-protocol";
 import {
+  arrowAnimationLayerId,
   circleLayerId,
   clusterCountLayerId,
   clusterLayerId,
   fillExtrusionLayerId,
   fillLayerId,
+  generatorArrowLayerId,
   generatorCircleLayerId,
   generatorFillLayerId,
   generatorLineLayerId,
@@ -87,7 +89,10 @@ export {
   vectorTileStyleLayerIds,
 } from "./layer-sync-tiles";
 export { hasLineGapLabels } from "./layer-sync-labels";
-export { setExternalDeckLayerOrderHandler } from "./layer-sync-external";
+export {
+  setExternalDeckLayerOrderHandler,
+  setMapDeckLayerOrderHandler,
+} from "./layer-sync-external";
 export { externalExtrusionLayerId } from "./layer-sync-external-paint";
 export { hasPendingExternalNativeFilters } from "./layer-sync-native-filters";
 export {
@@ -104,9 +109,14 @@ export {
 // Existing importers (MapController, tests) read it from here.
 export { hasZoomDependentClusterFilter };
 
-export function syncLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId?: string): void {
+export function syncLayer(
+  map: maplibregl.Map,
+  layer: GeoLibreLayer,
+  beforeId?: string,
+  allowExternalBridge = true,
+): void {
   if (isExternalNativeLayer(layer) || isVectorControlLayer(layer)) {
-    syncExternalNativeLayer(map, layer, beforeId);
+    syncExternalNativeLayer(map, layer, beforeId, allowExternalBridge);
     return;
   }
 
@@ -129,8 +139,14 @@ export function syncLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId?: 
       // Data without real Z coordinates keeps the normal 2D render even if the
       // flag is set (e.g. a saved flag after a tool dropped the Z values), so
       // the flag never leaves a layer invisible; the Z scan is cached per
-      // GeoJSON object.
-      if (styleValue(layer.style, "elevation3dEnabled") === true && layerHasZCoordinates(layer)) {
+      // GeoJSON object. The overlay sits on the primary map, so every map
+      // without the external bridge (split-view panes, the overview map) draws
+      // the layer flat.
+      if (
+        allowExternalBridge &&
+        styleValue(layer.style, "elevation3dEnabled") === true &&
+        layerHasZCoordinates(layer)
+      ) {
         removeLayerFromMap(map, layer.id, layer);
         return;
       }
@@ -182,10 +198,13 @@ export function removeLayerFromMap(
   layerId: string,
   layer?: GeoLibreLayer,
   survivingSourceIds?: ReadonlySet<string>,
+  allowExternalBridge = true,
 ): void {
   // Drop cached paint-bridge and source-reload state so a later layer reusing
   // this id in another project never skips a fresh apply or reload.
-  appliedBridgeState.delete(layerId);
+  if (allowExternalBridge) {
+    appliedBridgeState.delete(layerId);
+  }
   forgetSourceReloadRevision(map, layerId);
   // Ownership is recorded per map, so this is safe (and needed) even when the caller has no layer.
   removeStalePMTilesLineDecorations(map, layerId);
@@ -220,6 +239,8 @@ export function removeLayerFromMap(
     generatorFillLayerId(layerId),
     generatorLineLayerId(layerId),
     generatorCircleLayerId(layerId),
+    generatorArrowLayerId(layerId),
+    arrowAnimationLayerId(layerId),
     `layer-${layerId}-raster`,
     `layer-${layerId}-video`,
     `layer-${layerId}-image`,

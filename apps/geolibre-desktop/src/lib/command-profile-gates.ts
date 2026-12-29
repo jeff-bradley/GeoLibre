@@ -56,6 +56,7 @@ const COMMAND_MENU_ITEMS: ReadonlyArray<readonly [string, string]> = [
   ["project.share", "project.share"],
   ["project.collaborate", "project.collaborate"],
   ["project.print-layout", "project.printLayout"],
+  ["project.offline-data-package", "project.offlineDataPackage"],
   ["proc.whitebox", "processing.whitebox"],
   // One palette entry per Whitebox tool, gated like the category submenus.
   ["proc.whitebox.", "processing.whitebox"],
@@ -103,6 +104,8 @@ const COMMAND_MENU_ITEMS: ReadonlyArray<readonly [string, string]> = [
   ["view.reset-pitch-bearing", "view.resetPitchBearing"],
   ["view.reset-pitch", "view.resetPitch"],
   ["view.set-view", "view.setView"],
+  // The dialog opens from the Split view submenu.
+  ["view.small-multiples", "view.splitView"],
   ["view.color-vision.", "view.colorVision"],
   ["help.shortcuts", "help.keyboardShortcuts"],
   ["help.website", "help.website"],

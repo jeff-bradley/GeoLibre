@@ -21,6 +21,7 @@ import {
   isSecretAssistantField,
   mergeDesktopSettingsSecrets,
   splitDesktopSettingsSecrets,
+  stripDesktopSettingsSecretsForSession,
 } from "../lib/desktop-settings-secrets";
 import {
   reconcileIncomingDesktopSettingsSync,
@@ -43,14 +44,27 @@ import {
 } from "../lib/s3-connections";
 import { ASSISTANT_PROVIDER_IDS } from "../lib/assistant/provider";
 import type { AssistantProfile } from "../lib/assistant/provider";
+import { parseReasoningEffort } from "../lib/assistant/reasoning-effort";
 import {
   DEFAULT_TOUCH_UI_MODE,
   isTouchUiMode,
   TOUCH_UI_MODES,
   type TouchUiMode,
 } from "../lib/touch-ui";
+import {
+  DEFAULT_QUICK_ANALYSIS_DEM_SETTINGS,
+  normalizeQuickAnalysisDemSettings,
+  type QuickAnalysisDemSettings,
+  type QuickAnalysisViewshedOutputFormat,
+} from "../lib/quick-analysis-dem-settings";
 
-export { DEFAULT_TOUCH_UI_MODE, TOUCH_UI_MODES, type TouchUiMode };
+export {
+  DEFAULT_QUICK_ANALYSIS_DEM_SETTINGS,
+  DEFAULT_TOUCH_UI_MODE,
+  TOUCH_UI_MODES,
+  type QuickAnalysisDemSettings,
+  type TouchUiMode,
+};
 
 /** Notification-granularity options, in order. Single source of truth. */
 export const UPDATE_NOTIFICATION_LEVELS: readonly UpdateNotificationLevel[] = [
@@ -149,6 +163,8 @@ export interface DesktopSettings {
   updates: UpdateSettings;
   /** Native-app project restoration policy. Browser builds ignore this setting. */
   startup: StartupSettings;
+  /** Configurable elevation-data source used by Quick Analysis tools (issue #4166). */
+  quickAnalysisDem: QuickAnalysisDemSettings;
 }
 
 export type StartupProjectMode = "default" | "last" | "specific";
@@ -418,6 +434,7 @@ const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   uiProfile: DEFAULT_UI_PROFILE_SETTINGS,
   updates: DEFAULT_UPDATE_SETTINGS,
   startup: DEFAULT_STARTUP_SETTINGS,
+  quickAnalysisDem: DEFAULT_QUICK_ANALYSIS_DEM_SETTINGS,
 };
 
 /** The experience-level presets, in order. Single source of truth. */
@@ -463,6 +480,7 @@ export function normalizeDesktopSettings(settings: unknown): DesktopSettings {
     uiProfile: normalizeUiProfileSettings(candidate.uiProfile),
     updates: normalizeUpdateSettings(candidate.updates),
     startup: normalizeStartupSettings(candidate.startup),
+    quickAnalysisDem: normalizeQuickAnalysisDemSettings(candidate.quickAnalysisDem),
   };
 }
 
@@ -559,6 +577,7 @@ function normalizeAssistantProfiles(value: unknown, legacyEnv: unknown): Assista
         typeof candidate.modelId === "string" && candidate.modelId.trim()
           ? candidate.modelId.trim()
           : "";
+      const reasoningEffort = parseReasoningEffort(candidate.reasoningEffort);
       const fieldValues: Record<string, string> = {};
       if (
         candidate.fieldValues &&
@@ -590,6 +609,7 @@ function normalizeAssistantProfiles(value: unknown, legacyEnv: unknown): Assista
           name,
           provider,
           modelId,
+          ...(reasoningEffort ? { reasoningEffort } : {}),
           fieldValues,
           ...(configuredSecretKeys.length > 0 ? { configuredSecretKeys } : {}),
         }),
@@ -743,7 +763,10 @@ function loadDesktopSettings(): DesktopSettings {
   try {
     const stored = window.localStorage.getItem(DESKTOP_SETTINGS_STORAGE_KEY);
     if (!stored) return DEFAULT_DESKTOP_SETTINGS;
-    return normalizeDesktopSettings(JSON.parse(stored) as unknown);
+    const normalized = normalizeDesktopSettings(JSON.parse(stored) as unknown);
+    return credentialStorageLocation() === "session"
+      ? stripDesktopSettingsSecretsForSession(normalized)
+      : normalized;
   } catch {
     return DEFAULT_DESKTOP_SETTINGS;
   }
@@ -786,22 +809,75 @@ export function applyGroupPolicyUiProfile(uiProfile: UiProfileSettings | null): 
 /**
  * The localStorage form of `settings`. On desktop the credentials are stripped
  * (they live in the OS credential store), except legacy values whose migration
- * failed this session. When a group deployment policy is overriding `uiProfile`,
- * the pre-sign-in baseline is persisted instead so no identity-scoped policy
- * ever leaks across sessions.
+ * failed this session. In browser session-only mode credentials and secret-key
+ * markers are stripped so nothing secret is written to localStorage. When a
+ * group deployment policy is overriding `uiProfile`, the pre-sign-in baseline
+ * is persisted instead so no identity-scoped policy ever leaks across sessions.
  */
 export function serializeDesktopSettingsForStorage(settings: DesktopSettings): string {
   const toPersist =
     persistedUiProfileBaseline !== null
       ? { ...settings, uiProfile: persistedUiProfileBaseline }
       : settings;
-  if (credentialStorageLocation() === "browser") return JSON.stringify(toPersist);
+  const location = credentialStorageLocation();
+  if (location === "browser") return JSON.stringify(toPersist);
+  if (location === "session") {
+    return JSON.stringify(stripDesktopSettingsSecretsForSession(toPersist));
+  }
   const { publicSettings } = splitDesktopSettingsSecrets(toPersist);
   return JSON.stringify(
     preservedLegacyCredentialSecrets
       ? mergeDesktopSettingsSecrets(publicSettings, preservedLegacyCredentialSecrets)
       : publicSettings,
   );
+}
+
+/**
+ * Rewrites `geolibre.desktopSettings` in localStorage with all credential
+ * fields stripped. Used when entering browser session-only mode or purging
+ * leftover browser credentials at startup. Returns false if localStorage
+ * rejected the cleanup write.
+ */
+export function scrubDesktopSettingsSecretsFromStorage(): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    const existing = window.localStorage.getItem(DESKTOP_SETTINGS_STORAGE_KEY);
+    if (existing === null) return true;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(existing);
+    } catch {
+      // Unparseable JSON could still contain plaintext credentials; remove it.
+      window.localStorage.removeItem(DESKTOP_SETTINGS_STORAGE_KEY);
+      return true;
+    }
+    const normalized = normalizeDesktopSettings(parsed);
+    window.localStorage.setItem(
+      DESKTOP_SETTINGS_STORAGE_KEY,
+      JSON.stringify(stripDesktopSettingsSecretsForSession(normalized)),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Persists the current settings store to localStorage if persistence is enabled.
+ * Returns true when written or intentionally skipped (temporary policy settings),
+ * and false when localStorage rejected the write.
+ */
+export function flushDesktopSettingsToBrowserStorage(): boolean {
+  if (!shouldPersistDesktopSettings() || typeof window === "undefined") return true;
+  try {
+    window.localStorage.setItem(
+      DESKTOP_SETTINGS_STORAGE_KEY,
+      serializeDesktopSettingsForStorage(useDesktopSettingsStore.getState().desktopSettings),
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function saveDesktopSettings(settings: DesktopSettings): void {
@@ -830,6 +906,20 @@ export function setTouchUiMode(mode: TouchUiMode): void {
   setDesktopSettings({
     ...desktopSettings,
     layout: { ...desktopSettings.layout, touchUiMode: mode },
+  });
+}
+
+/** Update only `quickAnalysisDem.viewshedOutputFormat` without overwriting other desktop settings. */
+export function setQuickAnalysisViewshedOutputFormat(
+  format: QuickAnalysisViewshedOutputFormat,
+): void {
+  const { desktopSettings, setDesktopSettings } = useDesktopSettingsStore.getState();
+  setDesktopSettings({
+    ...desktopSettings,
+    quickAnalysisDem: {
+      ...desktopSettings.quickAnalysisDem,
+      viewshedOutputFormat: format,
+    },
   });
 }
 

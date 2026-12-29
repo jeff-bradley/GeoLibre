@@ -1,10 +1,11 @@
 import type { Feature, Point } from "geojson";
+import { isLocalUrl, isRootRelativeUrl, localOnlyEnabled } from "./local-only";
 import {
   geocodingApiKeyAccount,
   lookupProjectCredential,
   type ProjectCredentialLookup,
 } from "./project-credential-lookup";
-import { getRuntimeEnvironment } from "./runtime-env";
+import { getBuildEnvironment, getRuntimeEnvironment } from "./runtime-env";
 import type { GeocodingLocator } from "./types";
 
 /**
@@ -80,13 +81,17 @@ export type GeocodingProviderId =
   | "arcgis"
   | "arcgis-locator"
   | "mapbox"
+  | "mapricot"
   | "google"
-  | "cartociudad";
+  | "cartociudad"
+  | "none";
 
 /** The provider used when none is configured. */
 export const DEFAULT_GEOCODING_PROVIDER_ID: GeocodingProviderId = "nominatim";
 
 export interface GeocoderConfig {
+  /** Restrict geocoding requests to relative or loopback origins only. */
+  localOnly?: boolean;
   /** Which backend to dispatch through. */
   providerId: GeocodingProviderId;
   /** Forward (address -> point) endpoint. */
@@ -162,6 +167,12 @@ export interface ForwardRequestOptions {
    * published `addressFields`, they are sent instead of the single search string.
    */
   structuredFields?: Record<string, string>;
+  /**
+   * Optional `[west, south, east, north]` geographic extent in degrees to
+   * restrict forward search results when the provider supports spatial
+   * filtering.
+   */
+  bounds?: GeocodeBbox;
 }
 
 /** Per-request options passed to a provider's reverse URL builder. */
@@ -201,6 +212,152 @@ export interface GeocodeMatch {
 
 /** A `[west, south, east, north]` extent in degrees. */
 export type GeocodeBbox = [number, number, number, number];
+
+/** Result of normalizing a raw map viewport extent for spatial search filtering. */
+export type SearchBoundsStatus =
+  | { kind: "valid"; bounds: GeocodeBbox }
+  | { kind: "antimeridian"; bounds: GeocodeBbox }
+  | { kind: "invalid" };
+
+/** Round a bounding-box coordinate to 6 decimal places (~0.11 m at the equator). */
+function roundBoundsCoord(value: number): number {
+  return Number(value.toFixed(6));
+}
+
+/** Format a `[west, south, east, north]` box as `west,south,east,north`. */
+function formatBoundsCsv([west, south, east, north]: GeocodeBbox): string {
+  return [west, south, east, north].map((v) => String(roundBoundsCoord(v))).join(",");
+}
+
+/** Format a `[west, south, east, north]` box as an ArcGIS WGS 84 envelope JSON string. */
+function formatArcGisSearchExtent([west, south, east, north]: GeocodeBbox): string {
+  return JSON.stringify({
+    xmin: roundBoundsCoord(west),
+    ymin: roundBoundsCoord(south),
+    xmax: roundBoundsCoord(east),
+    ymax: roundBoundsCoord(north),
+    spatialReference: { wkid: 4326 },
+  });
+}
+
+/**
+ * Normalize a raw map viewport `[west, south, east, north]` extent for spatial
+ * search filtering.
+ *
+ * Handles unwrapped longitudes from repeated world copies (wrapping into
+ * `[-180, 180]`), wide spans covering >= 360 degrees (clamping to
+ * `[-180, 180]`), slight latitude overshoot (clamping to `[-90, 90]`), and
+ * antimeridian crossings (reported as `kind: "antimeridian"` with RFC 7946
+ * `west > east` so remote providers that reject inverted boxes do not fail or
+ * invert the search area). Degenerate or non-finite inputs return
+ * `{ kind: "invalid" }`.
+ */
+export function normalizeSearchBounds(
+  raw: readonly number[] | null | undefined,
+): SearchBoundsStatus {
+  if (!raw || raw.length !== 4) return { kind: "invalid" };
+  const [rawW, rawS, rawE, rawN] = raw;
+  if (
+    !Number.isFinite(rawW) ||
+    !Number.isFinite(rawS) ||
+    !Number.isFinite(rawE) ||
+    !Number.isFinite(rawN)
+  ) {
+    return { kind: "invalid" };
+  }
+  const south = Math.max(-90, Math.min(90, rawS));
+  const north = Math.max(-90, Math.min(90, rawN));
+  if (south >= north || rawW === rawE) return { kind: "invalid" };
+
+  if (rawW > rawE) {
+    if (rawW >= -180 && rawW <= 180 && rawE >= -180 && rawE <= 180) {
+      return { kind: "antimeridian", bounds: [rawW, south, rawE, north] };
+    }
+    return { kind: "invalid" };
+  }
+
+  const span = rawE - rawW;
+  if (span >= 360) {
+    return { kind: "valid", bounds: [-180, south, 180, north] };
+  }
+  if (rawW >= -180 && rawE <= 180) {
+    return { kind: "valid", bounds: [rawW, south, rawE, north] };
+  }
+  const west = ((((rawW + 180) % 360) + 360) % 360) - 180;
+  const unwrappedEast = west + span;
+  if (unwrappedEast <= 180) {
+    return { kind: "valid", bounds: [west, south, unwrappedEast, north] };
+  }
+  return { kind: "antimeridian", bounds: [west, south, unwrappedEast - 360, north] };
+}
+
+/** Split a longitude span (normal, unwrapped, or antimeridian-crossing) into 1 or 2 segments in `[-180, 180]`. */
+function longitudeSegments(west: number, east: number): Array<[number, number]> {
+  if (!Number.isFinite(west) || !Number.isFinite(east)) return [];
+  if (west > east) {
+    if (west >= -180 && west <= 180 && east >= -180 && east <= 180) {
+      return [
+        [west, 180],
+        [-180, east],
+      ];
+    }
+    return [];
+  }
+  const span = east - west;
+  if (span >= 360) return [[-180, 180]];
+  if (west >= -180 && east <= 180) return [[west, east]];
+  const wrappedWest = ((((west + 180) % 360) + 360) % 360) - 180;
+  const unwrappedEast = wrappedWest + span;
+  if (unwrappedEast <= 180) return [[wrappedWest, unwrappedEast]];
+  return [
+    [wrappedWest, 180],
+    [-180, unwrappedEast - 360],
+  ];
+}
+
+/**
+ * Whether two `[west, south, east, north]` geographic boxes intersect, handling
+ * both point boxes (`west === east`, `south === north`) and antimeridian
+ * crossings (RFC 7946 `west > east` or unwrapped `east > 180`).
+ */
+export function geocodeBboxesIntersect(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== 4 || b.length !== 4) return false;
+  const [aW, aS, aE, aN] = a;
+  const [bW, bS, bE, bN] = b;
+  if (
+    !Number.isFinite(aS) ||
+    !Number.isFinite(aN) ||
+    !Number.isFinite(bS) ||
+    !Number.isFinite(bN) ||
+    aS > aN ||
+    bS > bN
+  ) {
+    return false;
+  }
+  if (aS > bN || bS > aN) return false;
+  const aSegs = longitudeSegments(aW, aE);
+  const bSegs = longitudeSegments(bW, bE);
+  for (const [aw, ae] of aSegs) {
+    for (const [bw, be] of bSegs) {
+      if (aw <= be && bw <= ae) return true;
+      // +180 and -180 represent the same meridian on Earth.
+      if ((ae === 180 && bw === -180) || (be === 180 && aw === -180)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether a forward-geocode match intersects `bounds`. Uses the match's own
+ * `bbox` when reported (so an area overlapping the viewport is kept even if its
+ * centroid lies outside) and falls back to its point coordinates otherwise.
+ */
+export function isGeocodeMatchInBounds(match: GeocodeMatch, bounds: GeocodeBbox): boolean {
+  if (match.bbox) {
+    return geocodeBboxesIntersect(match.bbox, bounds);
+  }
+  return geocodeBboxesIntersect([match.lon, match.lat, match.lon, match.lat], bounds);
+}
 
 /**
  * Whether a raw coordinate is a number or a numeric-looking string
@@ -267,6 +424,13 @@ export interface GeocodingProvider {
   /** Whether reverse (point -> address) geocoding is supported. */
   reverse: boolean;
   /**
+   * Whether forward search supports strict spatial extent filtering via
+   * `ForwardRequestOptions.bounds`. Providers that only bias results or take
+   * no bounding box leave this false so the UI can show when the filter is not
+   * applied.
+   */
+  supportsBoundsFilter: boolean;
+  /**
    * Whether the provider's default configuration cannot work without an API
    * key / access token. Drives the "missing key" warning and disables the run.
    */
@@ -283,11 +447,24 @@ export interface GeocodingProvider {
    * when true. Only set for Google's Geocoding API today.
    */
   browserCorsRestricted?: boolean;
+  /**
+   * Whether the provider only works with its own default endpoints. Endpoint
+   * overrides (which may be left over from another provider, or inherited from
+   * the deployment) are then ignored and the Settings UI hides their fields.
+   */
+  fixedEndpoints?: boolean;
+  /**
+   * Page listing the data credits the provider's results carry. The Settings UI
+   * links to it when set.
+   */
+  attributionUrl?: string;
   /** Default forward endpoint used when the project does not override it. */
   defaultForwardEndpoint: string;
   /** Default reverse endpoint used when the project does not override it. */
   defaultReverseEndpoint: string;
   buildForwardUrl(config: GeocoderConfig, query: string, options: ForwardRequestOptions): string;
+  /** Optional header authentication, validated against the actual request URL. */
+  requestHeaders?(config: GeocoderConfig, url: string): Record<string, string>;
   parseForward(data: unknown): GeocodeMatch[];
   buildReverseUrl(
     config: GeocoderConfig,
@@ -379,19 +556,45 @@ function readString(obj: unknown, key: string): string | undefined {
   return undefined;
 }
 
+function buildRelativeOrAbsoluteUrl(endpoint: string, mutate: (url: URL) => void): string {
+  const trimmed = endpoint.trim();
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    if (!isRootRelativeUrl(trimmed)) {
+      throw new TypeError(`Invalid geocoder endpoint: ${endpoint}`);
+    }
+    const url = new URL(trimmed, "http://geolibre.local");
+    mutate(url);
+    const relative = `${url.pathname}${url.search}${url.hash}`;
+    if (url.origin !== "http://geolibre.local" || relative.startsWith("//")) {
+      throw new TypeError(`Invalid geocoder endpoint: ${endpoint}`);
+    }
+    return relative;
+  }
+  const url = new URL(trimmed);
+  mutate(url);
+  return url.toString();
+}
+
 /** Build a Nominatim forward-geocoding URL (jsonv2, address details on). */
 export function buildForwardGeocodeUrl(
   endpoint: string,
   query: string,
-  options: { email?: string; limit?: number } = {},
+  options: { email?: string; limit?: number; bounds?: GeocodeBbox } = {},
 ): string {
-  const url = new URL(endpoint);
-  url.searchParams.set("q", query);
-  url.searchParams.set("format", "jsonv2");
-  url.searchParams.set("addressdetails", "1");
-  url.searchParams.set("limit", String(options.limit ?? 1));
-  if (options.email) url.searchParams.set("email", options.email);
-  return url.toString();
+  return buildRelativeOrAbsoluteUrl(endpoint, (url) => {
+    url.searchParams.set("q", query);
+    url.searchParams.set("format", "jsonv2");
+    url.searchParams.set("addressdetails", "1");
+    url.searchParams.set("limit", String(options.limit ?? 1));
+    if (options.email) url.searchParams.set("email", options.email);
+    if (options.bounds) {
+      const normalized = normalizeSearchBounds(options.bounds);
+      if (normalized.kind === "valid") {
+        url.searchParams.set("viewbox", formatBoundsCsv(normalized.bounds));
+        url.searchParams.set("bounded", "1");
+      }
+    }
+  });
 }
 
 /** Build a Nominatim reverse-geocoding URL (jsonv2, address details on). */
@@ -401,14 +604,14 @@ export function buildReverseGeocodeUrl(
   lat: number,
   options: { email?: string; zoom?: number } = {},
 ): string {
-  const url = new URL(endpoint);
-  url.searchParams.set("lat", String(lat));
-  url.searchParams.set("lon", String(lon));
-  url.searchParams.set("format", "jsonv2");
-  url.searchParams.set("addressdetails", "1");
-  if (options.zoom !== undefined) url.searchParams.set("zoom", String(options.zoom));
-  if (options.email) url.searchParams.set("email", options.email);
-  return url.toString();
+  return buildRelativeOrAbsoluteUrl(endpoint, (url) => {
+    url.searchParams.set("lat", String(lat));
+    url.searchParams.set("lon", String(lon));
+    url.searchParams.set("format", "jsonv2");
+    url.searchParams.set("addressdetails", "1");
+    if (options.zoom !== undefined) url.searchParams.set("zoom", String(options.zoom));
+    if (options.email) url.searchParams.set("email", options.email);
+  });
 }
 
 /** Map one Nominatim forward result onto a normalized match, or null. */
@@ -533,6 +736,7 @@ const nominatimProvider: GeocodingProvider = {
   label: "Nominatim (OpenStreetMap)",
   forward: true,
   reverse: true,
+  supportsBoundsFilter: true,
   requiresApiKey: false,
   acceptsApiKey: false,
   defaultForwardEndpoint: DEFAULT_FORWARD_GEOCODE_ENDPOINT,
@@ -541,6 +745,7 @@ const nominatimProvider: GeocodingProvider = {
     buildForwardGeocodeUrl(config.forwardEndpoint, query, {
       email: options.email,
       limit: options.limit,
+      bounds: options.bounds,
     }),
   parseForward: (data) =>
     Array.isArray(data)
@@ -590,6 +795,7 @@ const peliasProvider: GeocodingProvider = {
   label: "Pelias",
   forward: true,
   reverse: true,
+  supportsBoundsFilter: true,
   // The default endpoint is hosted geocode.earth (key required), but a
   // self-hosted Pelias needs none, so the key is accepted yet not mandatory.
   requiresApiKey: false,
@@ -600,6 +806,16 @@ const peliasProvider: GeocodingProvider = {
     const url = new URL(config.forwardEndpoint);
     url.searchParams.set("text", query);
     if (options.limit) url.searchParams.set("size", String(options.limit));
+    if (options.bounds) {
+      const normalized = normalizeSearchBounds(options.bounds);
+      if (normalized.kind === "valid") {
+        const [west, south, east, north] = normalized.bounds;
+        url.searchParams.set("boundary.rect.min_lon", String(roundBoundsCoord(west)));
+        url.searchParams.set("boundary.rect.min_lat", String(roundBoundsCoord(south)));
+        url.searchParams.set("boundary.rect.max_lon", String(roundBoundsCoord(east)));
+        url.searchParams.set("boundary.rect.max_lat", String(roundBoundsCoord(north)));
+      }
+    }
     if (config.apiKey) url.searchParams.set("api_key", config.apiKey);
     return url.toString();
   },
@@ -640,6 +856,7 @@ const arcgisProvider: GeocodingProvider = {
   label: "ArcGIS World Geocoder",
   forward: true,
   reverse: true,
+  supportsBoundsFilter: true,
   requiresApiKey: true,
   acceptsApiKey: true,
   defaultForwardEndpoint:
@@ -652,6 +869,12 @@ const arcgisProvider: GeocodingProvider = {
     url.searchParams.set("f", "json");
     url.searchParams.set("outFields", "Match_addr");
     if (options.limit) url.searchParams.set("maxLocations", String(options.limit));
+    if (options.bounds) {
+      const normalized = normalizeSearchBounds(options.bounds);
+      if (normalized.kind === "valid") {
+        url.searchParams.set("searchExtent", formatBoundsCsv(normalized.bounds));
+      }
+    }
     if (config.apiKey) url.searchParams.set("token", config.apiKey);
     return url.toString();
   },
@@ -965,6 +1188,7 @@ const RESERVED_ARCGIS_QUERY_PARAMS = new Set([
   "outfields",
   "magickey",
   "maxlocations",
+  "searchextent",
   "token",
 ]);
 
@@ -1063,6 +1287,7 @@ const arcgisLocatorProvider: GeocodingProvider = {
   forward: true,
   // Per locator: see geocoderSupportsReverse.
   reverse: true,
+  supportsBoundsFilter: true,
   // A public locator needs no key; a secured one borrows a portal sign-in.
   requiresApiKey: false,
   acceptsApiKey: false,
@@ -1095,6 +1320,12 @@ const arcgisLocatorProvider: GeocodingProvider = {
     if (options.magicKey && structuredEntries.length === 0) {
       url.searchParams.set("magicKey", options.magicKey);
     }
+    if (options.bounds) {
+      const normalized = normalizeSearchBounds(options.bounds);
+      if (normalized.kind === "valid") {
+        url.searchParams.set("searchExtent", formatArcGisSearchExtent(normalized.bounds));
+      }
+    }
     if (options.limit) url.searchParams.set("maxLocations", String(options.limit));
     return url.toString();
   },
@@ -1118,6 +1349,7 @@ const mapboxProvider: GeocodingProvider = {
   label: "Mapbox",
   forward: true,
   reverse: true,
+  supportsBoundsFilter: true,
   requiresApiKey: true,
   acceptsApiKey: true,
   defaultForwardEndpoint: "https://api.mapbox.com/geocoding/v5/mapbox.places",
@@ -1126,6 +1358,12 @@ const mapboxProvider: GeocodingProvider = {
     const base = config.forwardEndpoint.replace(/\/+$/, "");
     const url = new URL(`${base}/${encodeURIComponent(query)}.json`);
     if (options.limit) url.searchParams.set("limit", String(options.limit));
+    if (options.bounds) {
+      const normalized = normalizeSearchBounds(options.bounds);
+      if (normalized.kind === "valid") {
+        url.searchParams.set("bbox", formatBoundsCsv(normalized.bounds));
+      }
+    }
     if (config.apiKey) url.searchParams.set("access_token", config.apiKey);
     return url.toString();
   },
@@ -1191,6 +1429,9 @@ const googleProvider: GeocodingProvider = {
   label: "Google",
   forward: true,
   reverse: true,
+  // Google Geocoding API `bounds` only biases ranking and does not restrict
+  // results to the bounding box.
+  supportsBoundsFilter: false,
   requiresApiKey: true,
   acceptsApiKey: true,
   browserCorsRestricted: true,
@@ -1359,6 +1600,8 @@ const cartociudadProvider: GeocodingProvider = {
   label: "CartoCiudad (IGN España)",
   forward: true,
   reverse: true,
+  // CartoCiudad `/find` has no bounding-box or extent query parameter.
+  supportsBoundsFilter: false,
   requiresApiKey: false,
   acceptsApiKey: false,
   defaultForwardEndpoint: CARTOCIUDAD_FORWARD_ENDPOINT,
@@ -1421,6 +1664,119 @@ const cartociudadProvider: GeocodingProvider = {
   },
 };
 
+const MAPRICOT_BASE = "https://api.mapricot.com/geocoding/v1";
+
+function mapricotResults(data: unknown): Record<string, unknown>[] {
+  if (!data || typeof data !== "object") return [];
+  const results = (data as { results?: unknown }).results;
+  if (!Array.isArray(results)) return [];
+  return results.filter(
+    (result): result is Record<string, unknown> =>
+      !!result && typeof result === "object" && !Array.isArray(result),
+  );
+}
+
+const mapricotProvider: GeocodingProvider = {
+  id: "mapricot",
+  label: "Mapricot",
+  forward: true,
+  reverse: true,
+  // Mapricot `/search` only supports a `focus` bias point and country codes,
+  // not a bounding-box filter.
+  supportsBoundsFilter: false,
+  requiresApiKey: true,
+  acceptsApiKey: true,
+  fixedEndpoints: true,
+  attributionUrl: "https://mapricot.com/docs/attribution/",
+  defaultForwardEndpoint: `${MAPRICOT_BASE}/search`,
+  defaultReverseEndpoint: `${MAPRICOT_BASE}/reverse`,
+  buildForwardUrl: (config, query, options) => {
+    const url = new URL(config.forwardEndpoint);
+    url.searchParams.set("q", query);
+    url.searchParams.set("limit", String(options.limit ?? 1));
+    return url.toString();
+  },
+  buildReverseUrl: (config, lon, lat) => {
+    const url = new URL(config.reverseEndpoint);
+    url.searchParams.set("lat", String(lat));
+    url.searchParams.set("lon", String(lon));
+    url.searchParams.set("limit", "1");
+    return url.toString();
+  },
+  requestHeaders: (config, requestUrl) => {
+    const url = new URL(requestUrl);
+    // Do not send credentials to project-configured endpoints or redirectors.
+    if (
+      url.origin !== "https://api.mapricot.com" ||
+      url.username ||
+      url.password ||
+      ![`${MAPRICOT_BASE}/search`, `${MAPRICOT_BASE}/reverse`].includes(
+        `${url.origin}${url.pathname}`,
+      )
+    ) {
+      throw new Error("Mapricot requires its official HTTPS geocoding endpoints.");
+    }
+    const key = config.apiKey?.trim();
+    if (!key) throw new GeocoderServiceError("Mapricot requires an API key.", 401);
+    if (nativeGeocodingFetch ? !key.startsWith("mapricot_sk_") : !key.startsWith("mapricot_pk_")) {
+      throw new GeocoderServiceError(
+        nativeGeocodingFetch
+          ? "Mapricot desktop geocoding requires a server key."
+          : "Mapricot web geocoding requires an origin-restricted browser key.",
+        401,
+      );
+    }
+    return { Authorization: `Bearer ${key}` };
+  },
+  parseForward: (data) =>
+    mapricotResults(data).flatMap((result) => {
+      const { lat, lon, label } = result;
+      if (
+        typeof lat !== "number" ||
+        typeof lon !== "number" ||
+        !Number.isFinite(lat) ||
+        !Number.isFinite(lon) ||
+        Math.abs(lat) > 90 ||
+        Math.abs(lon) > 180 ||
+        typeof label !== "string" ||
+        !label.trim()
+      )
+        return [];
+      return [{ lat, lon, displayName: label, score: null }];
+    }),
+  parseReverse: (data) => {
+    const result = mapricotResults(data)[0];
+    if (!result) return null;
+    const displayName = readString(result, "label")?.trim();
+    if (!displayName) return null;
+    const address = result.address;
+    return {
+      displayName,
+      parts:
+        address && typeof address === "object" && !Array.isArray(address)
+          ? stringifyParts(address as Record<string, unknown>)
+          : {},
+    };
+  },
+};
+
+const noneProvider: GeocodingProvider = {
+  id: "none",
+  label: "None (offline)",
+  forward: false,
+  reverse: false,
+  supportsBoundsFilter: false,
+  requiresApiKey: false,
+  acceptsApiKey: false,
+  fixedEndpoints: true,
+  defaultForwardEndpoint: "",
+  defaultReverseEndpoint: "",
+  buildForwardUrl: () => "",
+  buildReverseUrl: () => "",
+  parseForward: () => [],
+  parseReverse: () => null,
+};
+
 /** All selectable geocoding providers, Nominatim first (the default). */
 export const GEOCODING_PROVIDERS: readonly GeocodingProvider[] = [
   nominatimProvider,
@@ -1428,8 +1784,10 @@ export const GEOCODING_PROVIDERS: readonly GeocodingProvider[] = [
   arcgisProvider,
   arcgisLocatorProvider,
   mapboxProvider,
+  mapricotProvider,
   googleProvider,
   cartociudadProvider,
+  noneProvider,
 ];
 
 const PROVIDERS_BY_ID = new Map<GeocodingProviderId, GeocodingProvider>(
@@ -1447,6 +1805,14 @@ export function normalizeGeocodingProviderId(
 /** Look up a provider by id, falling back to Nominatim for unknown ids. */
 export function getGeocodingProvider(id: string | undefined | null): GeocodingProvider {
   return PROVIDERS_BY_ID.get(normalizeGeocodingProviderId(id)) ?? nominatimProvider;
+}
+
+/** Whether build-time or runtime environment variables enforce local-only geocoding. */
+function isEnvLocalOnly(): boolean {
+  return (
+    getBuildEnvironment().VITE_GEOCODER_LOCAL_ONLY === "1" ||
+    getRuntimeEnvironment().VITE_GEOCODER_LOCAL_ONLY === "1"
+  );
 }
 
 /**
@@ -1474,9 +1840,10 @@ export function getGeocoderConfig(): GeocoderConfig {
   const endpoints = locator ? locatorEndpoints(locator) : provider;
   // A locator's endpoints always come from its own URL: an override would send
   // its requests, and the portal token they may carry, somewhere else.
-  const overrides = provider.id === "arcgis-locator" ? {} : env;
+  const overrides = provider.id === "arcgis-locator" || provider.fixedEndpoints ? {} : env;
   return {
     providerId: provider.id,
+    ...(isEnvLocalOnly() ? { localOnly: true } : {}),
     forwardEndpoint: overrides.VITE_GEOCODER_ENDPOINT?.trim() || endpoints.defaultForwardEndpoint,
     reverseEndpoint:
       overrides.VITE_GEOCODER_REVERSE_ENDPOINT?.trim() || endpoints.defaultReverseEndpoint,
@@ -1513,6 +1880,8 @@ export function selectedGeocodingLocator(
 
 /** Inputs to {@link resolveGeocoderConfig}, mirroring the project preference. */
 export interface GeocodingPreferenceInput {
+  /** Restrict geocoding requests to relative or loopback origins only. */
+  localOnly?: boolean;
   providerId?: string;
   /** Per-provider API keys keyed by provider id. */
   apiKeys?: Record<string, string>;
@@ -1538,6 +1907,7 @@ export function usesBuiltInGeocoderEndpoints(
 ): boolean {
   const provider = getGeocodingProvider(providerIdOverride ?? input.providerId);
   if (provider.id === "arcgis-locator") return false;
+  if (provider.fixedEndpoints) return true;
   const forwardEndpoint = input.forwardEndpoint?.trim() || provider.defaultForwardEndpoint;
   const reverseEndpoint = input.reverseEndpoint?.trim() || provider.defaultReverseEndpoint;
   return (
@@ -1556,6 +1926,7 @@ export function resolveGeocoderConfig(
   lookup: ProjectCredentialLookup = lookupProjectCredential,
 ): GeocoderConfig {
   const provider = getGeocodingProvider(input.providerId);
+  const localOnly = input.localOnly === true || isEnvLocalOnly();
   if (provider.id === "arcgis-locator") {
     // A locator's endpoints come from its own URL; the project-wide overrides
     // belong to the built-in providers.
@@ -1563,14 +1934,16 @@ export function resolveGeocoderConfig(
     const endpoints = locator ? locatorEndpoints(locator) : provider;
     return {
       providerId: provider.id,
+      ...(localOnly ? { localOnly: true } : {}),
       forwardEndpoint: endpoints.defaultForwardEndpoint,
       reverseEndpoint: endpoints.defaultReverseEndpoint,
       email: input.email?.trim() || undefined,
       ...(locator ? { locator } : {}),
     };
   }
-  const forwardEndpoint = input.forwardEndpoint?.trim() || provider.defaultForwardEndpoint;
-  const reverseEndpoint = input.reverseEndpoint?.trim() || provider.defaultReverseEndpoint;
+  const overrides = provider.fixedEndpoints ? {} : input;
+  const forwardEndpoint = overrides.forwardEndpoint?.trim() || provider.defaultForwardEndpoint;
+  const reverseEndpoint = overrides.reverseEndpoint?.trim() || provider.defaultReverseEndpoint;
   // Only fall back to a device-stored provider API key when requests target the
   // provider's built-in endpoints, so a loaded project with a custom endpoint
   // cannot exfiltrate the user's stored key to an arbitrary host. Inline keys
@@ -1580,6 +1953,7 @@ export function resolveGeocoderConfig(
     : undefined;
   return {
     providerId: provider.id,
+    ...(localOnly ? { localOnly: true } : {}),
     forwardEndpoint,
     reverseEndpoint,
     email: input.email?.trim() || undefined,
@@ -1605,15 +1979,22 @@ function isCartociudadHost(hostname: string | null): boolean {
 /**
  * Whether requests to `endpoint` must be throttled AND row-capped. True for the
  * public Nominatim host (its usage policy applies) and, defensively, for any
- * endpoint that does not parse as a URL. Every other host (a self-hosted
- * Nominatim or a keyed provider) returns false.
+ * endpoint that is neither a valid URL nor a root-relative proxy path (`/...`,
+ * excluding protocol-relative `//...`). Every other host (a self-hosted
+ * Nominatim, root-relative proxy, or keyed provider) returns false.
  *
- * Note this is the *Nominatim policy* gate, not "is this host paced at all" —
+ * Root-relative proxies skip client-side Nominatim pacing and row caps, so
+ * operators must target a self-hosted geocoder or enforce upstream rate limits
+ * in the proxy rather than forwarding unpaced traffic to public Nominatim.
+ *
+ * Note this is the *Nominatim policy* gate, not "is this host paced at all":
  * see {@link geocoderMinIntervalMs}, which paces CartoCiudad more gently
  * without capping its row count.
  */
 export function shouldThrottle(endpoint: string): boolean {
-  const hostname = geocoderHostname(endpoint);
+  const trimmed = endpoint.trim();
+  if (isRootRelativeUrl(trimmed)) return false;
+  const hostname = geocoderHostname(trimmed);
   return hostname === null || hostname === NOMINATIM_PUBLIC_HOST;
 }
 
@@ -2003,6 +2384,7 @@ export function csvRowsToStructuredGeocodeRequests(
  * embedded builds).
  */
 let geocodingFetch: typeof globalThis.fetch | null = null;
+let nativeGeocodingFetch = false;
 
 /**
  * Override the fetch used for geocoding requests, or pass null to restore the
@@ -2020,8 +2402,9 @@ let geocodingFetch: typeof globalThis.fetch | null = null;
  *
  * Safe to call multiple times; only the most recent implementation is used.
  */
-export function setGeocodingFetch(fetchImpl: typeof globalThis.fetch | null): void {
+export function setGeocodingFetch(fetchImpl: typeof globalThis.fetch | null, native = false): void {
   geocodingFetch = fetchImpl;
+  nativeGeocodingFetch = fetchImpl !== null && native;
 }
 
 /**
@@ -2047,9 +2430,10 @@ export function setGeocodingTokenProvider(provider: GeocodingTokenProvider | nul
 }
 
 /** The token to send with a request for `config`, when its locator is secured. */
-async function locatorToken(config: GeocoderConfig): Promise<string | undefined> {
+async function locatorToken(config: GeocoderConfig, local: boolean): Promise<string | undefined> {
   const locator = config.providerId === "arcgis-locator" ? config.locator : undefined;
   if (!locator?.portalUrl || !geocodingTokenProvider) return undefined;
+  if (local && (!isLocalUrl(locator.url) || !isLocalUrl(locator.portalUrl))) return undefined;
   return geocodingTokenProvider(locator);
 }
 
@@ -2064,8 +2448,9 @@ async function locatorToken(config: GeocoderConfig): Promise<string | undefined>
 async function withLocatorToken(
   url: string,
   config: GeocoderConfig,
+  local = false,
 ): Promise<{ url: string; token: boolean }> {
-  const token = await locatorToken(config);
+  const token = await locatorToken(config, local);
   if (!token) return { url, token: false };
   const withToken = new URL(url);
   const base = `${config.locator?.url}/`;
@@ -2089,6 +2474,17 @@ export function geocoderSupportsReverse(config: GeocoderConfig): boolean {
   const provider = getGeocodingProvider(config.providerId);
   if (!provider.reverse) return false;
   return provider.id !== "arcgis-locator" || config.locator?.reverse !== false;
+}
+
+/**
+ * Whether `config`'s provider supports strict spatial extent filtering for
+ * forward search.
+ *
+ * @param config - The geocoder configuration.
+ * @returns Whether forward search can be limited to a geographic bounding box.
+ */
+export function geocoderSupportsBoundsFilter(config: GeocoderConfig): boolean {
+  return getGeocodingProvider(config.providerId).supportsBoundsFilter;
 }
 
 /**
@@ -2130,17 +2526,30 @@ export function parseArcGISSuggestions(data: unknown): GeocodeSuggestion[] {
  * Ask the selected locator for suggestions that complete `text`. Resolve one
  * with {@link geocodeForward} and its `magicKey`.
  *
+ * When `options.bounds` is supplied, `searchExtent` is forwarded to the
+ * locator's `suggest` endpoint. Because ArcGIS `suggest` returns only
+ * `{ text, magicKey }` without coordinates, spatial filtering during typing
+ * depends on the locator honoring `searchExtent`; final coordinate-level bounds
+ * verification runs when {@link geocodeForward} resolves the picked `magicKey`
+ * with the same `bounds`.
+ *
  * @param text - What the user has typed so far.
- * @param options - Abort signal, configuration and the most suggestions wanted.
+ * @param options - Abort signal, configuration, optional extent, and max suggestions.
  * @returns The suggestions.
  * @throws GeocoderUnsupportedError When the geocoder does not suggest.
  * @throws GeocoderServiceError For an HTTP or service error.
  */
 export async function geocodeSuggest(
   text: string,
-  options: { signal?: AbortSignal; config?: GeocoderConfig; limit?: number } = {},
+  options: {
+    signal?: AbortSignal;
+    config?: GeocoderConfig;
+    limit?: number;
+    bounds?: GeocodeBbox;
+  } = {},
 ): Promise<GeocodeSuggestion[]> {
   const config = options.config ?? getGeocoderConfig();
+  if (config.providerId === "none") return [];
   if (!geocoderSupportsSuggest(config)) {
     throw new GeocoderUnsupportedError("The selected geocoder does not offer suggestions.");
   }
@@ -2148,11 +2557,21 @@ export async function geocodeSuggest(
   url.searchParams.set("text", text);
   url.searchParams.set("f", "json");
   if (options.limit) url.searchParams.set("maxSuggestions", String(options.limit));
-  const request = await withLocatorToken(url.toString(), config);
+  if (options.bounds) {
+    const normalized = normalizeSearchBounds(options.bounds);
+    if (normalized.kind === "valid") {
+      url.searchParams.set("searchExtent", formatArcGisSearchExtent(normalized.bounds));
+    }
+  }
+  const local = localOnlyEnabled(config.localOnly || isEnvLocalOnly());
+  const targetUrl = url.toString();
+  if (local && !isLocalUrl(targetUrl)) return [];
+  const request = await withLocatorToken(targetUrl, config, local);
+  if (local && !isLocalUrl(request.url)) return [];
   const response = await geocodeFetch()(request.url, {
     signal: options.signal,
     headers: { Accept: "application/json" },
-    ...(request.token ? { redirect: "error" as const } : {}),
+    ...(local || request.token ? { redirect: "error" as const } : {}),
   });
   if (!response.ok) {
     throw httpStatusError(response);
@@ -2171,18 +2590,22 @@ export async function geocodeSuggest(
  */
 export async function fetchArcGISLocatorInfo(
   url: string,
-  options: { signal?: AbortSignal; token?: string } = {},
+  options: { signal?: AbortSignal; token?: string; localOnly?: boolean } = {},
 ): Promise<ArcGISLocatorCapabilities> {
   const base = normalizeArcGISLocatorUrl(url);
   if (!base) throw new GeocoderServiceError("Not an ArcGIS GeocodeServer URL.");
+  const local = localOnlyEnabled(options.localOnly || isEnvLocalOnly());
+  if (local && !isLocalUrl(base)) {
+    throw new GeocoderServiceError("Geocoding is restricted to local endpoints.");
+  }
   const request = new URL(base);
   request.searchParams.set("f", "json");
   if (options.token) request.searchParams.set("token", options.token);
   const response = await geocodeFetch()(request.toString(), {
     signal: options.signal,
     headers: { Accept: "application/json" },
-    // A redirect would replay the token to wherever it points.
-    ...(options.token ? { redirect: "error" as const } : {}),
+    // A redirect would replay the token to wherever it points or escape localOnly.
+    ...(local || options.token ? { redirect: "error" as const } : {}),
   });
   if (!response.ok) {
     throw httpStatusError(response);
@@ -2252,6 +2675,24 @@ function wrapLongitude(lon: number): number | null {
 }
 
 /**
+ * A Mapricot key must not be serialized into another provider's request URL.
+ * Providers that take no key never send one, so a leftover key is harmless there.
+ */
+function assertGeocoderCredentialBinding(config: GeocoderConfig): void {
+  const key = config.apiKey?.trim();
+  if (
+    config.providerId !== "mapricot" &&
+    getGeocodingProvider(config.providerId).acceptsApiKey &&
+    (key?.startsWith("mapricot_sk_") || key?.startsWith("mapricot_pk_"))
+  ) {
+    throw new GeocoderServiceError(
+      "A Mapricot API key cannot be used with another geocoding provider.",
+      401,
+    );
+  }
+}
+
+/**
  * Forward-geocode a single query through the configured provider, returning
  * normalized matches.
  */
@@ -2267,10 +2708,20 @@ export async function geocodeForward(
     attributes?: boolean;
     /** Structured field values for an ArcGIS GeocodeServer locator. */
     structuredFields?: Record<string, string>;
+    /** Optional `[west, south, east, north]` extent to limit search results. */
+    bounds?: GeocodeBbox;
   } = {},
 ): Promise<GeocodeMatch[]> {
   const config = options.config ?? getGeocoderConfig();
+  assertGeocoderCredentialBinding(config);
   const provider = getGeocodingProvider(config.providerId);
+  const local = localOnlyEnabled(config.localOnly || isEnvLocalOnly());
+  if (!provider.forward || (local && !isLocalUrl(config.forwardEndpoint))) return [];
+  const normalizedBounds =
+    provider.supportsBoundsFilter && options.bounds
+      ? normalizeSearchBounds(options.bounds)
+      : undefined;
+  const activeBounds = normalizedBounds?.kind === "valid" ? normalizedBounds.bounds : undefined;
   const request = await withLocatorToken(
     provider.buildForwardUrl(config, query, {
       email: config.email,
@@ -2278,19 +2729,26 @@ export async function geocodeForward(
       magicKey: options.magicKey,
       attributes: options.attributes,
       structuredFields: options.structuredFields,
+      bounds: activeBounds,
     }),
     config,
+    local,
   );
+  if (local && !isLocalUrl(request.url)) return [];
+  const authHeaders = provider.requestHeaders?.(config, request.url);
   const response = await geocodeFetch()(request.url, {
     signal: options.signal,
-    headers: { Accept: "application/json" },
-    ...(request.token ? { redirect: "error" as const } : {}),
+    headers: { Accept: "application/json", ...authHeaders },
+    ...(local || request.token || authHeaders ? { redirect: "error" as const } : {}),
   });
   if (!response.ok) {
     throw httpStatusError(response);
   }
   const data: unknown = await readGeocodeJson(response);
-  return provider.parseForward(data);
+  const matches = provider.parseForward(data);
+  return activeBounds
+    ? matches.filter((match) => isGeocodeMatchInBounds(match, activeBounds))
+    : matches;
 }
 
 /**
@@ -2307,9 +2765,15 @@ export async function geocodeReverse(
     return null;
   }
   const config = options.config ?? getGeocoderConfig();
+  assertGeocoderCredentialBinding(config);
   const provider = getGeocodingProvider(config.providerId);
+  if (provider.id === "none") return null;
   if (!geocoderSupportsReverse(config)) {
     throw new GeocoderUnsupportedError("The selected geocoder does not support reverse geocoding.");
+  }
+  const local = localOnlyEnabled(config.localOnly || isEnvLocalOnly());
+  if (local && !isLocalUrl(config.reverseEndpoint)) {
+    return null;
   }
   const request = await withLocatorToken(
     provider.buildReverseUrl(config, wrappedLon, lat, {
@@ -2317,11 +2781,14 @@ export async function geocodeReverse(
       zoom: options.zoom,
     }),
     config,
+    local,
   );
+  if (local && !isLocalUrl(request.url)) return null;
+  const authHeaders = provider.requestHeaders?.(config, request.url);
   const response = await geocodeFetch()(request.url, {
     signal: options.signal,
-    headers: { Accept: "application/json" },
-    ...(request.token ? { redirect: "error" as const } : {}),
+    headers: { Accept: "application/json", ...authHeaders },
+    ...(local || request.token || authHeaders ? { redirect: "error" as const } : {}),
   });
   if (!response.ok) {
     throw httpStatusError(response);

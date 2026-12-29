@@ -860,7 +860,7 @@ def build_server(workspace: Workspace) -> MCPServer:
         name: str,
         endpoint: str,
         type_name: str,
-        version: str = "2.0.0",
+        version: str | None = None,
         output_format: str = "application/json",
         srs_name: str | None = "EPSG:4326",
         max_features: int | None = 1000,
@@ -876,7 +876,11 @@ def build_server(workspace: Workspace) -> MCPServer:
             name: The layer's display name.
             endpoint: The WFS service endpoint.
             type_name: The feature type, e.g. `topp:states`.
-            version: WFS protocol version, e.g. `2.0.0` or `1.1.0`.
+            version: Explicit WFS protocol version, e.g. `2.0.0` or `1.1.0`.
+                When omitted or blank, infer a version the desktop form offers
+                from the endpoint if its `SERVICE` is absent, blank, or WFS;
+                otherwise use `2.0.0`. Explicit values are stripped but not
+                remapped.
             output_format: Requested format; it must yield GeoJSON.
             srs_name: Response CRS, or null to omit it.
             max_features: Feature cap per request, or null for all.
@@ -1613,7 +1617,14 @@ def build_server(workspace: Workspace) -> MCPServer:
         `link`, or `image` — `link` renders an http(s) URL as an anchor and
         `image` renders one as a thumbnail), `hover`, `decimals`, `thousands`,
         `date_format` (`date`, `datetime`, `time`, `iso`, `year`), `prefix`,
-        `suffix`, and `link_label`.
+        `suffix`, `link_label`, and `rank`.
+
+        `rank` (`highest` or `lowest`) goes on a `number` field. The click
+        popup then says where the feature's value stands among the layer's
+        features, such as "12th highest of 67", with `highest` making the
+        largest value 1st. It shows on a layer that holds its features, such
+        as GeoJSON, not on a tile layer or one that loads only the features in
+        view.
 
         Args:
             path: Path to the `.geolibre.json` file.
@@ -2675,14 +2686,16 @@ def build_server(workspace: Workspace) -> MCPServer:
         """Set the Print Layout composer's page, title, and map furniture.
 
         Only the settings given change. Common ones: `title`, `subtitle`,
-        `paper_size` (`a4`, `a3`, `letter`, `legal`, `tabloid`, `fullhd`,
-        `hd`, `uhd4k`, `square`, `custom`), `orientation` (`portrait`,
-        `landscape`), `export_dpi` (72, 150, 300), `show_legend`,
-        `show_scale_bar`, `show_north_arrow`, `show_footer`/`footer_text`,
-        `capture_mode` (`viewport`, `extent`) with `extent_bbox`
-        `[w, s, e, n]`, `show_data_table`/`table_layer_id`,
-        `show_data_chart`/`chart_layer_id`, and `atlas_enabled`/
-        `atlas_layer_id` (layer settings take an id or name).
+        `paper_size` (`a4`, `a3`, `a5`, `letter`, `legal`, `tabloid`,
+        `halfletter`, `fullhd`, `hd`, `uhd4k`, `square`, `custom`),
+        `orientation` (`portrait`, `landscape`), `export_dpi` (72, 150,
+        300), `show_legend`, `show_scale_bar`, `show_north_arrow`,
+        `show_footer`/`footer_text`, `capture_mode` (`viewport`, `extent`)
+        with `extent_bbox` `[w, s, e, n]`, `show_data_table`/
+        `table_layer_id`, `show_data_chart`/`chart_layer_id`,
+        `atlas_enabled`/`atlas_layer_id` (layer settings take an id or
+        name), and `atlas_booklet` (`none`, `left`, `right`: the edge to
+        bind an atlas booklet on).
 
         Args:
             path: Path to the `.geolibre.json` file.

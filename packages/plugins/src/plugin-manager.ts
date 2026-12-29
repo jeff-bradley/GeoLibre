@@ -1,5 +1,12 @@
 import { isPluginEngineSupported } from "./types";
 import {
+  PLUGIN_API_VERSION,
+  PluginApiIncompatibleError,
+  checkPluginApiCompatibility,
+  resolveHostPluginApiVersion,
+  type PluginApiCompatibilityResult,
+} from "./plugin-api-version";
+import {
   createLazyPlugin,
   PluginOperationSupersededError,
   type LazyPluginRegistration,
@@ -23,6 +30,8 @@ import type {
   GeoLibreFileHandler,
   GeoLibreFloatingPanelRegistration,
   GeoLibreMapControlPosition,
+  GeoLibreMapRecordingHandle,
+  GeoLibreMapRecordingOptions,
   GeoLibrePlugin,
   GeoLibreMenuContribution,
   GeoLibreRightPanelRegistration,
@@ -31,6 +40,8 @@ import type {
 } from "./types";
 
 const ownedMapProtocols = new Map<string, Set<() => void>>();
+/** The plugin behind each map recording that is starting or running. */
+const ownedMapRecordings = new Map<AbortController, string>();
 
 /**
  * Drop the host-side registrations a plugin owns once it stops being active
@@ -42,6 +53,7 @@ function releaseOwnedRegistrations(id: string): void {
   // First, before any panel `onClose` hook below can run plugin code: a
   // protocol or timeline registration from there belongs to a newer activation.
   for (const dispose of ownedMapProtocols.get(id) ?? []) dispose();
+  for (const [recording, owner] of ownedMapRecordings) if (owner === id) recording.abort();
   unsubscribeTimelineByOwner(id);
   releaseTimelineRangeByOwner(id);
   unregisterAssistantToolsByOwner(id);
@@ -55,6 +67,7 @@ function releaseOwnedRegistrations(id: string): void {
 
 export class PluginManager {
   private renderer: MapRendererKind | null = null;
+  private lastHostApiVersion: string = PLUGIN_API_VERSION;
   private deferredState: ProjectPluginState | null = null;
   private deferredActive = new Set<string>();
   /** Bumped by every restoreProjectState so a superseded restore's scopes go stale. */
@@ -64,9 +77,25 @@ export class PluginManager {
     return isPluginEngineSupported(this.plugins.get(id), app.getMapRenderer?.() ?? "maplibre");
   }
 
+  private hostApiVersion(app: GeoLibreAppAPI): string {
+    return resolveHostPluginApiVersion(app);
+  }
+
+  private apiCompatibility(id: string, app: GeoLibreAppAPI): PluginApiCompatibilityResult {
+    return checkPluginApiCompatibility(this.plugins.get(id), this.hostApiVersion(app));
+  }
+
+  private isApiCompatible(id: string, app: GeoLibreAppAPI): boolean {
+    return this.apiCompatibility(id, app).compatible;
+  }
+
   /** Whether a session-scoped plugin stays active through a restore on this renderer. */
   private keepsSessionActivation(id: string, app: GeoLibreAppAPI): boolean {
-    return Boolean(this.plugins.get(id)?.sessionScoped) && this.supportsEngine(id, app);
+    return (
+      !this.disabled.has(id) &&
+      Boolean(this.plugins.get(id)?.sessionScoped) &&
+      this.supportsEngine(id, app)
+    );
   }
 
   private scopeAppToPlugin(
@@ -94,10 +123,12 @@ export class PluginManager {
       ...options,
       pluginName: plugin?.name,
       isLive: () =>
+        !this.disabled.has(id) &&
         this.plugins.get(id) === plugin &&
         this.activationGenerations.get(id) === generation &&
         (this.activating.has(id) || this.active.has(id)),
       canAddControl: () =>
+        !this.disabled.has(id) &&
         this.plugins.get(id) === plugin &&
         (app.getMapRenderer?.() ?? "maplibre") === renderer &&
         (options.hostHelper || this.supportsEngine(id, app)) &&
@@ -110,6 +141,7 @@ export class PluginManager {
     if (app.setUrlParameters) {
       scoped.setUrlParameters = (params) => {
         if (
+          this.disabled.has(id) ||
           this.plugins.get(id) !== plugin ||
           this.activationGenerations.get(id) !== generation ||
           (!this.active.has(id) && !this.activating.has(id)) ||
@@ -161,6 +193,28 @@ export class PluginManager {
   private plugins = new Map<string, GeoLibrePlugin>();
   private active = new Set<string>();
   private defaultActive = new Set<string>();
+  /** Plugin ids disabled by deployment policy (never activated or lazily loaded). */
+  private disabled = new Set<string>();
+  /**
+   * Live project state captured when deployment policy disables a plugin
+   * mid-session so subsequent project snapshots preserve user edits instead of
+   * reverting to the older `deferredState`. Cleared on the next project restore,
+   * re-enable, or unregister.
+   */
+  private disabledSnapshots = new Map<
+    string,
+    {
+      position?: GeoLibreMapControlPosition;
+      hasSettings: boolean;
+      settings?: unknown;
+    }
+  >();
+  /**
+   * Plugin ids whose external bundles were refused for API incompatibility
+   * before registration, kept so project restore and save preserve their
+   * saved activation, control positions, and settings for compatible hosts.
+   */
+  private apiIncompatibleIds = new Set<string>();
   private defaultMapControlPositions = new Map<string, GeoLibreMapControlPosition>();
   private handledUrlParametersByContext = new Map<string, Set<string>>();
   private inFlightUrlContexts = new Map<string, number>();
@@ -173,6 +227,13 @@ export class PluginManager {
   private lastActivationErrors = new Map<string, unknown>();
   private activationGenerations = new Map<string, number>();
   private activationResults = new Map<string, Promise<boolean>>();
+  /**
+   * What the last restore wants on if a pending activation fails: the plugin of
+   * the same exclusive group that the project lists. An empty list means that it
+   * lists none, so nothing comes up. Without an entry, no restore has named this
+   * activation, so the plugins that it displaced come back.
+   */
+  private readonly restoredFallbacks = new WeakMap<Promise<boolean>, string[]>();
   private activating = new Set<string>();
   private version = 0;
   private lazyPlugins = new Map<string, ReturnType<typeof createLazyPlugin>>();
@@ -189,6 +250,7 @@ export class PluginManager {
     const controller: ReturnType<typeof createLazyPlugin> = createLazyPlugin(registration, {
       restoreGeneration: () => this.restorePass,
       isRegistered: () => this.plugins.get(id) === controller.plugin,
+      isDisabled: () => this.disabled.has(id),
       changed: () => this.notify(),
       reportError: (error) => console.warn(`[GeoLibre] Could not restore plugin '${id}'.`, error),
     });
@@ -198,12 +260,18 @@ export class PluginManager {
 
   /** Prepare saved settings before a host invokes a module's data/UI helper. */
   async preparePlugin(id: string, app: GeoLibreAppAPI): Promise<GeoLibrePlugin | undefined> {
+    if (this.disabled.has(id)) return undefined;
     const plugin = this.plugins.get(id);
     if (!plugin) return undefined;
     const controller = this.lazyPlugins.get(id);
-    return controller
-      ? controller.prepare(this.scopeAppToPlugin(app, id, { hostHelper: true }, this.restorePass))
-      : plugin;
+    if (!controller) return plugin;
+    const implementation = await controller.prepare(
+      this.scopeAppToPlugin(app, id, { hostHelper: true }, this.restorePass),
+    );
+    if (this.disabled.has(id)) {
+      throw new PluginOperationSupersededError(`Plugin '${id}' preparation was superseded.`);
+    }
+    return implementation;
   }
 
   /** Run a host helper against prepared state and the current project scope. */
@@ -218,6 +286,7 @@ export class PluginManager {
     const implementation = await this.preparePlugin(id, app);
     if (!implementation) return;
     if (
+      this.disabled.has(id) ||
       registered !== this.plugins.get(id) ||
       restorePass !== this.restorePass ||
       renderer !== (app.getMapRenderer?.() ?? "maplibre")
@@ -244,6 +313,7 @@ export class PluginManager {
       }
     }
     this.plugins.set(plugin.id, plugin);
+    this.apiIncompatibleIds.delete(plugin.id);
     // Keep the first registration's claim so another plugin cannot overwrite
     // or clear its published state, even when that owner is inactive.
     const claimed = new Set(
@@ -276,7 +346,7 @@ export class PluginManager {
     // layer control is added by MapController.init regardless of plugin state).
     if (plugin.activeByDefault) {
       this.defaultActive.add(plugin.id);
-      if (!deferDefaultActivation) this.active.add(plugin.id);
+      if (!deferDefaultActivation && !this.disabled.has(plugin.id)) this.active.add(plugin.id);
     } else {
       this.defaultActive.delete(plugin.id);
     }
@@ -307,7 +377,191 @@ export class PluginManager {
 
   /** Whether a plugin is currently marked active by default for fresh projects. */
   isDefaultActive(id: string): boolean {
-    return this.defaultActive.has(id);
+    return this.defaultActive.has(id) && !this.disabled.has(id);
+  }
+
+  /** Whether a plugin id is disabled by deployment policy. */
+  isDisabled(id: string): boolean {
+    return this.disabled.has(id);
+  }
+
+  /** Return all plugin ids currently disabled by deployment policy. */
+  getDisabledIds(): string[] {
+    return Array.from(this.disabled);
+  }
+
+  /**
+   * Replace the set of policy-disabled plugin ids. Any currently active plugin
+   * in the new set is deactivated (via `app` when provided, or cleared in place
+   * during pre-mount startup). Returns the ids deactivated by this call.
+   */
+  setDisabledPlugins(ids: Iterable<string>, app?: GeoLibreAppAPI): string[] {
+    const next = new Set<string>();
+    for (const raw of ids) {
+      const id = raw.trim();
+      if (id) next.add(id);
+    }
+    const previousDisabled = this.disabled;
+    const setChanged =
+      next.size !== previousDisabled.size ||
+      Array.from(next).some((id) => !previousDisabled.has(id));
+
+    // Preserve live project state (activation, position, edited settings) for
+    // plugins that were running before policy disabled them so a subsequent
+    // save or snapshot does not revert edits or drop the plugin's activation.
+    for (const id of next) {
+      if (previousDisabled.has(id)) continue;
+      const plugin = this.plugins.get(id);
+      const wasActive = this.active.has(id);
+      if (!plugin || (this.renderer === null && !wasActive)) continue;
+      const compatible =
+        (!this.renderer || isPluginEngineSupported(plugin, this.renderer)) &&
+        checkPluginApiCompatibility(plugin, this.lastHostApiVersion).compatible;
+      if (!compatible) continue;
+      if (wasActive && !plugin.sessionScoped) {
+        this.deferredActive.add(id);
+      }
+      let position: GeoLibreMapControlPosition | undefined;
+      let hasSettings = false;
+      let settings: unknown;
+      try {
+        position = plugin.getMapControlPosition?.();
+        settings = plugin.getProjectState?.();
+        hasSettings = true;
+      } catch (error) {
+        console.warn(
+          `[GeoLibre] Could not snapshot plugin '${id}' before disabling for deployment policy.`,
+          error,
+        );
+        position ??= this.deferredState?.mapControlPositions[id];
+        if (
+          this.deferredState?.settings &&
+          Object.prototype.hasOwnProperty.call(this.deferredState.settings, id)
+        ) {
+          settings = this.deferredState.settings[id];
+          hasSettings = true;
+        }
+      }
+      this.disabledSnapshots.set(id, { position, hasSettings, settings });
+    }
+    const reEnabledSnapshots = new Map<
+      string,
+      {
+        position?: GeoLibreMapControlPosition;
+        hasSettings: boolean;
+        settings?: unknown;
+      }
+    >();
+    for (const id of previousDisabled) {
+      if (!next.has(id)) {
+        const snapshot = this.disabledSnapshots.get(id);
+        if (snapshot) reEnabledSnapshots.set(id, snapshot);
+        this.disabledSnapshots.delete(id);
+      }
+    }
+
+    this.disabled = next;
+
+    // Restore captured live settings/positions for plugins re-enabled after a
+    // policy teardown (for example helper-created Components controls cleared
+    // by `teardownLoaded`) so re-enabling does not discard project content.
+    if (app && reEnabledSnapshots.size > 0) {
+      for (const [id, snapshot] of reEnabledSnapshots) {
+        const plugin = this.plugins.get(id);
+        if (!plugin || !this.supportsEngine(id, app) || !this.isApiCompatible(id, app)) continue;
+        const scopedApp = this.scopeAppToPlugin(app, id, { hostHelper: true }, this.restorePass);
+        try {
+          if (
+            snapshot.position &&
+            plugin.setMapControlPosition &&
+            plugin.getMapControlPosition?.() !== snapshot.position
+          ) {
+            plugin.setMapControlPosition(scopedApp, snapshot.position);
+          }
+          if (snapshot.hasSettings && snapshot.settings !== undefined && plugin.applyProjectState) {
+            plugin.applyProjectState(scopedApp, snapshot.settings);
+          }
+        } catch (error) {
+          console.warn(
+            `[GeoLibre] Plugin '${id}' threw while restoring state after re-enabling from deployment policy.`,
+            error,
+          );
+        }
+      }
+    }
+    const deactivated: string[] = [];
+    for (const id of next) {
+      // Cancel any pending lazy restore or activation even when the plugin is
+      // currently inactive so an in-flight chunk load cannot apply state after
+      // policy disabled it.
+      if (!previousDisabled.has(id) || this.active.has(id) || this.activating.has(id)) {
+        this.lazyPlugins.get(id)?.cancelPending();
+      }
+      if (!this.active.has(id)) {
+        if (!previousDisabled.has(id) || this.activating.has(id)) {
+          if (app) {
+            try {
+              this.lazyPlugins.get(id)?.teardownLoaded(this.scopeAppToPlugin(app, id));
+            } catch (error) {
+              console.warn(
+                `[GeoLibre] Plugin '${id}' threw while tearing down helper UI for deployment policy.`,
+                error,
+              );
+            }
+          }
+          this.nextActivationGeneration(id);
+          this.activationResults.delete(id);
+          releaseOwnedRegistrations(id);
+        }
+        continue;
+      }
+      if (app) {
+        try {
+          this.deactivate(id, app);
+        } catch (error) {
+          console.warn(
+            `[GeoLibre] Plugin '${id}' threw while deactivating for deployment policy.`,
+            error,
+          );
+          this.active.delete(id);
+          this.nextActivationGeneration(id);
+          this.activationResults.delete(id);
+          releaseOwnedRegistrations(id);
+        }
+      } else {
+        this.active.delete(id);
+        this.nextActivationGeneration(id);
+        this.activationResults.delete(id);
+        releaseOwnedRegistrations(id);
+      }
+      deactivated.push(id);
+    }
+    if (setChanged || (deactivated.length > 0 && !app)) {
+      this.notify();
+    }
+    return deactivated;
+  }
+
+  /**
+   * Record a plugin id whose external bundle was refused for API
+   * incompatibility before registration so project restore and save preserve
+   * its saved activation, control position, and settings for compatible hosts.
+   * Ignored when a plugin with that id is already registered.
+   */
+  markApiIncompatible(id: string, error?: unknown): void {
+    if (this.plugins.has(id)) return;
+    this.apiIncompatibleIds.add(id);
+    if (error !== undefined) this.lastActivationErrors.set(id, error);
+  }
+
+  /** Clear a previously recorded pre-registration API-incompatibility mark. */
+  clearApiIncompatible(id: string): void {
+    if (this.plugins.has(id)) return;
+    this.apiIncompatibleIds.delete(id);
+    this.deferredActive.delete(id);
+    if (this.lastActivationErrors.get(id) instanceof PluginApiIncompatibleError) {
+      this.lastActivationErrors.delete(id);
+    }
   }
 
   // Remove a plugin at runtime: deactivate it first (so an active plugin tears
@@ -335,7 +589,9 @@ export class PluginManager {
     releaseOwnedRegistrations(id);
     this.clearUrlParameters(id, app);
     this.plugins.delete(id);
+    this.apiIncompatibleIds.delete(id);
     this.lazyPlugins.delete(id);
+    this.disabledSnapshots.delete(id);
     this.deferredActive.delete(id);
     this.defaultActive.delete(id);
     this.defaultMapControlPositions.delete(id);
@@ -390,7 +646,28 @@ export class PluginManager {
     const mapControlPositions: ProjectPluginState["mapControlPositions"] = {};
     const settings: ProjectPluginState["settings"] = {};
     for (const plugin of this.plugins.values()) {
-      if (this.renderer && !isPluginEngineSupported(plugin, this.renderer)) {
+      if (this.disabled.has(plugin.id)) {
+        const snapshot = this.disabledSnapshots.get(plugin.id);
+        if (snapshot) {
+          if (snapshot.position) mapControlPositions[plugin.id] = snapshot.position;
+          if (snapshot.hasSettings && snapshot.settings !== undefined) {
+            settings[plugin.id] = snapshot.settings;
+          }
+        } else {
+          const position = fallbackState?.mapControlPositions[plugin.id];
+          if (position) mapControlPositions[plugin.id] = position;
+          if (
+            fallbackState?.settings &&
+            Object.prototype.hasOwnProperty.call(fallbackState.settings, plugin.id)
+          )
+            settings[plugin.id] = fallbackState.settings[plugin.id];
+        }
+        continue;
+      }
+      if (
+        (this.renderer && !isPluginEngineSupported(plugin, this.renderer)) ||
+        !checkPluginApiCompatibility(plugin, this.lastHostApiVersion).compatible
+      ) {
         const position = fallbackState?.mapControlPositions[plugin.id];
         if (position) mapControlPositions[plugin.id] = position;
         if (
@@ -422,17 +699,36 @@ export class PluginManager {
       }
     }
 
+    for (const id of this.apiIncompatibleIds) {
+      if (this.plugins.has(id)) continue;
+      const position = fallbackState?.mapControlPositions[id];
+      if (position) mapControlPositions[id] = position;
+      if (
+        fallbackState?.settings &&
+        Object.prototype.hasOwnProperty.call(fallbackState.settings, id)
+      ) {
+        settings[id] = fallbackState.settings[id];
+      }
+    }
+
+    const activePluginIds = Array.from(this.plugins.keys()).filter(
+      (id) =>
+        !this.plugins.get(id)?.sessionScoped &&
+        (this.active.has(id) || this.deferredActive.has(id)),
+    );
+    for (const id of this.apiIncompatibleIds) {
+      if (!this.plugins.has(id) && this.deferredActive.has(id)) {
+        activePluginIds.push(id);
+      }
+    }
+
     return {
       // The manager does not track external plugin sources; callers that
       // persist project state must overwrite manifestUrls with the real list
       // (see TopToolbar.handleSave and persistProjectPluginState).
       manifestUrls: [],
       // A session-scoped plugin's activation is not part of the project.
-      activePluginIds: Array.from(this.plugins.keys()).filter(
-        (id) =>
-          !this.plugins.get(id)?.sessionScoped &&
-          (this.active.has(id) || this.deferredActive.has(id)),
-      ),
+      activePluginIds,
       mapControlPositions,
       settings,
     };
@@ -498,17 +794,40 @@ export class PluginManager {
     }
   }
 
+  /**
+   * Activate a registered plugin. Returns `false` when the plugin is unknown,
+   * unsupported on the active renderer, already activating, or declines
+   * activation. Throws {@link PluginApiIncompatibleError} synchronously before
+   * invoking `plugin.activate` when the plugin's declared `pluginApiVersion`
+   * does not match the host API (cooperating plugins calling
+   * `app.activatePlugin` receive `false` instead).
+   */
   activate(id: string, app: GeoLibreAppAPI): boolean | Promise<boolean> {
+    if (this.disabled.has(id)) return false;
     const plugin = this.plugins.get(id);
     if (!plugin || !this.supportsEngine(id, app) || this.activating.has(id)) return false;
     const pendingResult = this.activationResults.get(id);
     if (pendingResult) return pendingResult;
     if (this.active.has(id)) return true;
+    const apiCompatibility = this.apiCompatibility(id, app);
+    if (!apiCompatibility.compatible) {
+      const error = new PluginApiIncompatibleError({
+        pluginId: plugin.id,
+        pluginName: plugin.name,
+        declaredApiVersion: apiCompatibility.declaredApiVersion,
+        hostApiVersion: apiCompatibility.hostApiVersion,
+        reason: apiCompatibility.reason,
+      });
+      this.lastActivationErrors.set(id, error);
+      throw error;
+    }
     this.lastActivationErrors.delete(id);
     this.notifyBeforeActivate(id);
     const displaced = this.deactivateExclusiveSiblings(id, plugin, app);
+    let result: Promise<boolean> | null = null;
     const restoreDisplaced = () => {
-      for (const displacedId of displaced) {
+      const fallback = result ? this.restoredFallbacks.get(result) : undefined;
+      for (const displacedId of fallback ?? displaced) {
         try {
           void this.activate(displacedId, app);
         } catch (restoreError) {
@@ -534,15 +853,26 @@ export class PluginManager {
     } finally {
       this.activating.delete(id);
     }
-    if (activated === false) {
+    if (activated === false || this.disabled.has(id)) {
+      if (activated !== false) {
+        try {
+          plugin.deactivate(this.scopeAppToPlugin(app, id));
+        } catch (error) {
+          console.warn(
+            `[GeoLibre] Plugin '${id}' threw while reverting activation disabled by policy.`,
+            error,
+          );
+        }
+      }
       releaseOwnedRegistrations(id);
       this.clearUrlParameters(id, app, true);
       restoreDisplaced();
       return false;
     }
+    this.deferredActive.delete(id);
     this.active.add(id);
     this.notify();
-    const result = this.watchAsyncActivation(id, activated, app, generation, restoreDisplaced);
+    result = this.watchAsyncActivation(id, activated, app, generation, restoreDisplaced);
     if (!result) return true;
     this.trackActivationResult(id, result);
     return result;
@@ -573,7 +903,7 @@ export class PluginManager {
     if (!isThenable(activated)) return null;
     return Promise.resolve(activated).then(
       (result) => {
-        if (result === false) {
+        if (result === false || this.disabled.has(id)) {
           if (this.rollbackFailedActivation(id, app, generation)) onFailure?.();
           return false;
         }
@@ -644,6 +974,9 @@ export class PluginManager {
       // `onClose` callback fired during panel cleanup fails `canAddControl` and
       // cannot re-register orphaned surfaces under the deactivated plugin.
       this.active.delete(id);
+      if (!this.disabled.has(id)) {
+        this.deferredActive.delete(id);
+      }
       this.nextActivationGeneration(id);
       this.activationResults.delete(id);
       releaseOwnedRegistrations(id);
@@ -684,7 +1017,14 @@ export class PluginManager {
    */
   applyPluginState(id: string, app: GeoLibreAppAPI, state: unknown): boolean {
     const plugin = this.plugins.get(id);
-    if (!plugin?.applyProjectState || !this.supportsEngine(id, app)) return false;
+    if (
+      this.disabled.has(id) ||
+      !plugin?.applyProjectState ||
+      !this.supportsEngine(id, app) ||
+      !this.isApiCompatible(id, app)
+    ) {
+      return false;
+    }
     const updated = plugin.applyProjectState(this.scopeAppToPlugin(app, id), state);
     if (updated === false) return false;
     this.notify();
@@ -726,7 +1066,9 @@ export class PluginManager {
 
     try {
       for (const [id, plugin] of this.plugins) {
-        if (!plugin.handleUrlParameters || !this.supportsEngine(id, app)) continue;
+        if (this.disabled.has(id) || !plugin.handleUrlParameters || !this.supportsEngine(id, app)) {
+          continue;
+        }
 
         const parameterNames = this.urlParameterNamesById.get(id) ?? [];
         if (parameterNames.length === 0 || !parameterNames.some((name) => params.has(name))) {
@@ -796,7 +1138,14 @@ export class PluginManager {
     position: GeoLibreMapControlPosition,
   ): void {
     const plugin = this.plugins.get(id);
-    if (!plugin?.setMapControlPosition || !this.supportsEngine(id, app)) return;
+    if (
+      this.disabled.has(id) ||
+      !plugin?.setMapControlPosition ||
+      !this.supportsEngine(id, app) ||
+      !this.isApiCompatible(id, app)
+    ) {
+      return;
+    }
     const updated = plugin.setMapControlPosition(this.scopeAppToPlugin(app, id), position);
     if (updated === false) return;
     this.notify();
@@ -805,7 +1154,23 @@ export class PluginManager {
   restoreProjectState(
     state: ProjectPluginState | null,
     app: GeoLibreAppAPI,
-    options: { resetMissingSettings?: boolean; mapReplaced?: boolean } = {},
+    options: {
+      resetMissingSettings?: boolean;
+      mapReplaced?: boolean;
+      /**
+       * This project was already restored onto this map, and only the map style
+       * was reloaded (a basemap change). Active plugins stay on, where they are,
+       * and are given their live state again, which some need to redraw what the
+       * style dropped: `state` can be older, or have nothing for them.
+       */
+      styleReloaded?: boolean;
+      /**
+       * Plugins switched on in this project that `state` does not list yet,
+       * because they are still loading. They stay on, unless the map was
+       * replaced or changed its engine under them.
+       */
+      keepLoading?: readonly string[];
+    } = {},
   ): void {
     const restorePass = ++this.restorePass;
     const renderer = app.getMapRenderer?.() ?? "maplibre";
@@ -835,25 +1200,96 @@ export class PluginManager {
         }
       }
     }
+    const isSameProjectState = !options.resetMissingSettings && state === this.deferredState;
+    const preservedDisabledActive = new Set<string>();
+    if (isSameProjectState) {
+      for (const id of this.deferredActive) {
+        if (this.disabled.has(id) && this.disabledSnapshots.has(id)) {
+          preservedDisabledActive.add(id);
+        }
+      }
+    } else {
+      this.disabledSnapshots.clear();
+    }
     this.renderer = renderer;
+    this.lastHostApiVersion = this.hostApiVersion(app);
     this.deferredState = state;
     this.deferredActive.clear();
+    for (const id of preservedDisabledActive) {
+      this.deferredActive.add(id);
+    }
     const requestedActive = [
-      ...(state?.activePluginIds ?? Array.from(this.defaultActive)),
+      ...(state?.activePluginIds ??
+        Array.from(this.defaultActive).filter((id) => !this.disabled.has(id))),
       ...pendingSessions,
+      // Last, so the newest choice wins its exclusive group.
+      ...(options.keepLoading ?? []).filter((id) => this.activationResults.has(id)),
     ];
     const targetActive = new Set<string>();
     const exclusiveTargets = new Map<string, string>();
+    const rejectedIncompatible = new Set<string>();
     for (const id of requestedActive) {
+      if (this.disabled.has(id)) {
+        // Keep a saved project's activation list intact when re-saved under a
+        // deployment that disables a built-in plugin, without loading or
+        // activating the plugin here.
+        if (state?.activePluginIds?.includes(id)) {
+          this.deferredActive.add(id);
+        }
+        continue;
+      }
       if (!this.supportsEngine(id, app)) {
         this.deferredActive.add(id);
         continue;
       }
-      const group = this.plugins.get(id)?.exclusiveGroup;
+      const plugin = this.plugins.get(id);
+      if (!plugin) {
+        if (this.apiIncompatibleIds.has(id)) {
+          // Preserve requested activation for an external plugin refused before
+          // registration due to API incompatibility.
+          this.deferredActive.add(id);
+        }
+        continue;
+      }
+      const apiCompatibility = this.apiCompatibility(id, app);
+      if (!apiCompatibility.compatible) {
+        // Preserve requested activation for future compatible hosts when this
+        // host saves the project, matching unsupported-engine deferral.
+        this.deferredActive.add(id);
+        if (!rejectedIncompatible.has(id)) {
+          rejectedIncompatible.add(id);
+          const error = new PluginApiIncompatibleError({
+            pluginId: plugin.id,
+            pluginName: plugin.name,
+            declaredApiVersion: apiCompatibility.declaredApiVersion,
+            hostApiVersion: apiCompatibility.hostApiVersion,
+            reason: apiCompatibility.reason,
+          });
+          this.lastActivationErrors.set(id, error);
+          console.warn(`[GeoLibre] ${error.englishMessage}`);
+          this.notifyActivationError(id, error);
+        }
+        continue;
+      }
+      const group = plugin.exclusiveGroup;
       const previous = group ? exclusiveTargets.get(group) : undefined;
       if (previous) targetActive.delete(previous);
+      const pending = this.activationResults.get(id);
+      if (pending && previous !== id) {
+        this.restoredFallbacks.set(pending, previous ? [previous] : []);
+      }
       if (group) exclusiveTargets.set(group, id);
       targetActive.add(id);
+    }
+    if (options.styleReloaded) {
+      // A plugin can be on without the store listing it yet, such as one that
+      // another plugin activated.
+      for (const id of this.active) {
+        const group = this.plugins.get(id)?.exclusiveGroup;
+        const stored = group ? exclusiveTargets.get(group) : undefined;
+        if (stored) targetActive.delete(stored);
+        targetActive.add(id);
+      }
     }
     let changed = false;
 
@@ -923,12 +1359,21 @@ export class PluginManager {
     // are inactive at this point, so applyProjectState only caches their state
     // for the upcoming activate() call rather than doing live DOM work.
     for (const [id, plugin] of this.plugins) {
-      if (!this.supportsEngine(id, app)) continue;
+      if (
+        this.disabled.has(id) ||
+        !this.supportsEngine(id, app) ||
+        !this.isApiCompatible(id, app)
+      ) {
+        continue;
+      }
       // One scoped app per plugin so any menu it (re)registers from
       // setMapControlPosition/applyProjectState is owner-tagged correctly.
       const scopedApp = scopeForRestore(id);
+      const keepLive = Boolean(options.styleReloaded) && this.active.has(id);
       const defaultPosition = this.defaultMapControlPositions.get(id);
-      const targetPosition = state?.mapControlPositions[id] ?? defaultPosition;
+      const targetPosition = keepLive
+        ? undefined
+        : (state?.mapControlPositions[id] ?? defaultPosition);
       if (targetPosition && plugin.setMapControlPosition) {
         try {
           const currentPosition = plugin.getMapControlPosition?.();
@@ -945,18 +1390,22 @@ export class PluginManager {
       // project resets can opt into clearing cached state for every plugin,
       // and a plugin whose state is project data (not a preference) opts into
       // being cleared by any load that does not carry it.
+      // A style reload hands every live plugin its state, stored or not: a line
+      // drawn since the last save has to be drawn again on the new style too.
       const hasSetting =
         Boolean(state?.settings) && Object.prototype.hasOwnProperty.call(state?.settings, id);
       if (
         plugin.applyProjectState &&
-        (hasSetting || options.resetMissingSettings || plugin.clearsStateOnProjectLoad)
+        (keepLive || hasSetting || options.resetMissingSettings || plugin.clearsStateOnProjectLoad)
       ) {
         try {
-          const updated = plugin.applyProjectState(
-            scopedApp,
-            hasSetting ? state?.settings[id] : undefined,
-          );
-          if (updated !== false) changed = true;
+          const stored = hasSetting ? state?.settings[id] : undefined;
+          const next = keepLive ? plugin.getProjectState?.() : stored;
+          // Nothing to give back to a live plugin: `undefined` would clear it.
+          if (!keepLive || next !== undefined) {
+            const updated = plugin.applyProjectState(scopedApp, next);
+            if (updated !== false) changed = true;
+          }
         } catch (error) {
           console.warn(`[GeoLibre] Plugin '${id}' threw while restoring project state.`, error);
         }
@@ -993,11 +1442,22 @@ export class PluginManager {
       } finally {
         this.activating.delete(id);
       }
-      if (activated === false) {
+      if (activated === false || this.disabled.has(id)) {
+        if (activated !== false) {
+          try {
+            plugin.deactivate(this.scopeAppToPlugin(app, id));
+          } catch (error) {
+            console.warn(
+              `[GeoLibre] Plugin '${id}' threw while reverting restored activation disabled by policy.`,
+              error,
+            );
+          }
+        }
         releaseOwnedRegistrations(id);
         this.clearUrlParameters(id, app, true);
         continue;
       }
+      this.deferredActive.delete(id);
       this.active.add(id);
       changed = true;
       // Restoring a saved project re-activates plugins the same way the user
@@ -1120,6 +1580,7 @@ function scopeAppToPlugin(
     !app.clearTimelineRange &&
     !app.setTimelineGranularity &&
     !app.setDeckLayers &&
+    !app.startMapRecording &&
     !app.registerMapProtocol
   )
     return app;
@@ -1204,6 +1665,35 @@ function scopeAppToPlugin(
     scoped.setDeckLayers = (layers) => {
       if (canAddControl?.() === false || isLive?.() === false) return;
       setLayersWithOwner(layers, pluginId);
+    };
+  }
+
+  if (app.startMapRecording) {
+    // Same host-side owner injection. The signal ends the recording when the
+    // plugin stops being active, also while it is still starting.
+    const startWithOwner = app.startMapRecording as (
+      options: GeoLibreMapRecordingOptions | undefined,
+      owner: { id: string; name: string; signal: AbortSignal },
+    ) => Promise<GeoLibreMapRecordingHandle>;
+    scoped.startMapRecording = async (options) => {
+      if (isLive?.() === false) {
+        throw new Error("Map recordings can only be started by an active plugin.");
+      }
+      const controller = new AbortController();
+      const release = () => void ownedMapRecordings.delete(controller);
+      ownedMapRecordings.set(controller, pluginId);
+      try {
+        const recording = await startWithOwner(options, {
+          id: pluginId,
+          name: pluginName ?? pluginId,
+          signal: controller.signal,
+        });
+        void recording.finished.then(release, release);
+        return recording;
+      } catch (error) {
+        release();
+        throw error;
+      }
     };
   }
 

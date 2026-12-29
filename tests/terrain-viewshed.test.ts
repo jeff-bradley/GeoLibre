@@ -8,7 +8,11 @@
  */
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { fromArrayBuffer } from "geotiff";
+import { initCogWasm } from "../packages/processing/src/cog-convert-engine";
 import {
   assembleTerrainDem,
   computeViewshed,
@@ -17,6 +21,8 @@ import {
   decodeTerrariumRgba,
   metersToLatDegrees,
   tileForLngLat,
+  viewshedToCogBytes,
+  viewshedToRasterData,
   viewshedToRgba,
   zoomForRadius,
   type TerrainDem,
@@ -40,6 +46,54 @@ function demOf(
 }
 
 const CENTRE = { lng: 0, lat: 0, heightMeters: 2 };
+
+async function withMockTerrariumTiles(
+  responseForRequest: (requestIndex: number) => { ok: boolean; size?: number },
+  run: () => Promise<void>,
+): Promise<void> {
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const original = {
+    fetch: globalThis.fetch,
+    createImageBitmap: globals.createImageBitmap,
+    OffscreenCanvas: globals.OffscreenCanvas,
+  };
+  const pixels = new Uint8ClampedArray(256 * 256 * 4);
+  for (let i = 0; i < pixels.length; i += 4) {
+    pixels[i] = 128;
+    pixels[i + 3] = 255;
+  }
+  let requestIndex = 0;
+
+  try {
+    globalThis.fetch = (async () => {
+      const response = responseForRequest(requestIndex);
+      requestIndex += 1;
+      const size = response.size ?? 256;
+      return new Response(String(size), {
+        status: response.ok ? 200 : 500,
+      });
+    }) as typeof fetch;
+    globals.createImageBitmap = async (blob: Blob) => {
+      const size = Number(await blob.text());
+      return { width: size, height: size, close() {} };
+    };
+    globals.OffscreenCanvas = class {
+      getContext() {
+        return {
+          drawImage() {},
+          getImageData: () => ({ data: pixels }),
+        };
+      }
+    };
+    await run();
+  } finally {
+    globalThis.fetch = original.fetch;
+    if (original.createImageBitmap === undefined) delete globals.createImageBitmap;
+    else globals.createImageBitmap = original.createImageBitmap;
+    if (original.OffscreenCanvas === undefined) delete globals.OffscreenCanvas;
+    else globals.OffscreenCanvas = original.OffscreenCanvas;
+  }
+}
 
 describe("decodeTerrariumElevation", () => {
   it("decodes sea level and known offsets", () => {
@@ -161,6 +215,77 @@ describe("computeViewshed", () => {
 });
 
 describe("assembleTerrainDem bounds", () => {
+  it("reports the source, zoom, and effective cropped-grid resolution", async () => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const original = {
+      fetch: globalThis.fetch,
+      createImageBitmap: globals.createImageBitmap,
+      OffscreenCanvas: globals.OffscreenCanvas,
+    };
+    const pixels = new Uint8ClampedArray(256 * 256 * 4);
+    for (let i = 0; i < pixels.length; i += 4) {
+      pixels[i] = 128;
+      pixels[i + 3] = 255;
+    }
+    const requestedUrls: string[] = [];
+    const tileUrl = "https://terrain.example/{z}/{x}/{y}.png";
+
+    try {
+      globalThis.fetch = (async (url: string | URL | Request) => {
+        requestedUrls.push(String(url));
+        return new Response(new Uint8Array([1]), { status: 200 });
+      }) as typeof fetch;
+      globals.createImageBitmap = async () => ({
+        width: 256,
+        height: 256,
+        close() {},
+      });
+      globals.OffscreenCanvas = class {
+        getContext() {
+          return {
+            drawImage() {},
+            getImageData: () => ({ data: pixels }),
+          };
+        }
+      };
+
+      const radiusMeters = 2_000;
+      const dem = await assembleTerrainDem({
+        lng: 0,
+        lat: 0,
+        radiusMeters,
+        tileUrl,
+      });
+
+      assert.ok(dem);
+      assert.deepEqual(dem.elevationSource, {
+        identifier: "terrarium",
+        urlTemplate: tileUrl,
+      });
+      assert.equal(dem.terrainZoom, zoomForRadius(radiusMeters, 0));
+      const terrainTiles = dem.terrainTiles;
+      assert.ok(terrainTiles);
+      assert.deepEqual(terrainTiles, {
+        loaded: requestedUrls.length,
+        requested: requestedUrls.length,
+      });
+      assert.deepEqual(dem.samplingResolutionMeters, {
+        x: (radiusMeters * 2) / (dem.width - 1),
+        y: (radiusMeters * 2) / (dem.height - 1),
+      });
+      assert.ok(dem.samplingResolutionMeters.x > 0);
+      assert.ok(dem.samplingResolutionMeters.y > 0);
+      assert.ok(requestedUrls.length > 0);
+      assert.ok(requestedUrls.every((url) => !url.includes("{") && !url.includes("}")));
+    } finally {
+      globalThis.fetch = original.fetch;
+      if (original.createImageBitmap === undefined) delete globals.createImageBitmap;
+      else globals.createImageBitmap = original.createImageBitmap;
+      if (original.OffscreenCanvas === undefined) delete globals.OffscreenCanvas;
+      else globals.OffscreenCanvas = original.OffscreenCanvas;
+    }
+  });
+
   it("rejects positions beyond the Web Mercator limit", async () => {
     // The tile grid is undefined past ~85 degrees; a request there would
     // otherwise be left to fail as 404s partway through the assembly.
@@ -185,6 +310,133 @@ describe("assembleTerrainDem bounds", () => {
       }),
       null,
     );
+  });
+
+  it("records partial default Terrarium tile coverage when some requests fail", async () => {
+    await withMockTerrariumTiles(
+      (requestIndex) => ({ ok: requestIndex !== 0 }),
+      async () => {
+        const dem = await assembleTerrainDem({ lng: 0, lat: 0, radiusMeters: 2_000 });
+        assert.ok(dem);
+        const terrainTiles = dem.terrainTiles;
+        assert.ok(terrainTiles);
+        assert.ok(terrainTiles.requested > 1);
+        assert.deepEqual(terrainTiles, {
+          loaded: terrainTiles.requested - 1,
+          requested: terrainTiles.requested,
+        });
+      },
+    );
+  });
+
+  it("records complete default Terrarium tile coverage when every request succeeds", async () => {
+    await withMockTerrariumTiles(
+      () => ({ ok: true }),
+      async () => {
+        const dem = await assembleTerrainDem({ lng: 0, lat: 0, radiusMeters: 2_000 });
+        assert.ok(dem);
+        const terrainTiles = dem.terrainTiles;
+        assert.ok(terrainTiles);
+        assert.ok(terrainTiles.requested > 0);
+        assert.equal(terrainTiles.loaded, terrainTiles.requested);
+      },
+    );
+  });
+
+  it("does not count a decoded tile whose dimensions do not match the mosaic", async () => {
+    await withMockTerrariumTiles(
+      (requestIndex) => ({ ok: true, size: requestIndex === 0 ? 255 : 256 }),
+      async () => {
+        const dem = await assembleTerrainDem({ lng: 0, lat: 0, radiusMeters: 2_000 });
+        assert.ok(dem);
+        const terrainTiles = dem.terrainTiles;
+        assert.ok(terrainTiles);
+        assert.deepEqual(terrainTiles, {
+          loaded: terrainTiles.requested - 1,
+          requested: terrainTiles.requested,
+        });
+      },
+    );
+  });
+
+  it("records missing tiles returned as null by a custom provider", async () => {
+    let requestIndex = 0;
+    const dem = await assembleTerrainDem({
+      lng: 0,
+      lat: 0,
+      radiusMeters: 2_000,
+      terrainSource: {
+        tileSize: 256,
+        maxZoom: 15,
+        metadata: { identifier: "custom", urlTemplate: "custom://terrain" },
+        fetchTile: async () => {
+          const missing = requestIndex === 0;
+          requestIndex += 1;
+          return missing
+            ? null
+            : { width: 256, height: 256, values: new Float32Array(256 * 256).fill(10) };
+        },
+      },
+    });
+
+    assert.ok(dem);
+    const terrainTiles = dem.terrainTiles;
+    assert.ok(terrainTiles);
+    assert.deepEqual(terrainTiles, {
+      loaded: terrainTiles.requested - 1,
+      requested: terrainTiles.requested,
+    });
+  });
+
+  it("does not count all-NaN full-size custom tiles but still returns the DEM", async () => {
+    let requestIndex = 0;
+    const dem = await assembleTerrainDem({
+      lng: 0,
+      lat: 0,
+      radiusMeters: 2_000,
+      terrainSource: {
+        tileSize: 256,
+        maxZoom: 15,
+        metadata: { identifier: "custom", urlTemplate: "custom://terrain" },
+        fetchTile: async () => {
+          const values = new Float32Array(256 * 256);
+          values.fill(requestIndex++ === 0 ? Number.NaN : 10);
+          return { width: 256, height: 256, values };
+        },
+      },
+    });
+
+    assert.ok(dem);
+    const terrainTiles = dem.terrainTiles;
+    assert.ok(terrainTiles);
+    assert.ok(terrainTiles.requested > 1);
+    assert.deepEqual(terrainTiles, {
+      loaded: terrainTiles.requested - 1,
+      requested: terrainTiles.requested,
+    });
+  });
+
+  it("counts a custom tile containing both NaN and finite elevations", async () => {
+    const dem = await assembleTerrainDem({
+      lng: 0,
+      lat: 0,
+      radiusMeters: 2_000,
+      terrainSource: {
+        tileSize: 256,
+        maxZoom: 15,
+        metadata: { identifier: "custom", urlTemplate: "custom://terrain" },
+        fetchTile: async () => {
+          const values = new Float32Array(256 * 256).fill(Number.NaN);
+          values[values.length - 1] = 10;
+          return { width: 256, height: 256, values };
+        },
+      },
+    });
+
+    assert.ok(dem);
+    const terrainTiles = dem.terrainTiles;
+    assert.ok(terrainTiles);
+    assert.equal(terrainTiles.loaded, terrainTiles.requested);
   });
 });
 
@@ -346,5 +598,50 @@ describe("viewshedToRgba", () => {
       agreement >= 0.95,
       `expected >= 95% cell-for-cell agreement with direct O(n^3) sightlines, got ${(agreement * 100).toFixed(2)}%`,
     );
+  });
+});
+
+describe("viewshedToRasterData and viewshedToCogBytes (#4236)", () => {
+  it("converts a viewshed result into EPSG:4326 RasterData with 1/0/NaN values", () => {
+    const dem = demOf(4, 3, (col, row) => (col === 0 && row === 0 ? Number.NaN : 100));
+    const result = computeViewshed(dem, CENTRE, 0, { curvature: false });
+    result.visible.fill(0);
+    result.visible[5] = 1;
+
+    const raster = viewshedToRasterData(result, dem);
+    assert.equal(raster.width, 4);
+    assert.equal(raster.height, 3);
+    assert.equal(raster.originX, dem.bbox[0]);
+    assert.equal(raster.originY, dem.bbox[3]);
+    assert.ok(Math.abs(raster.resX - (dem.bbox[2] - dem.bbox[0]) / 4) < 1e-12);
+    assert.ok(Math.abs(raster.resY - (dem.bbox[3] - dem.bbox[1]) / 3) < 1e-12);
+    assert.equal(raster.geoKeys.GeographicTypeGeoKey, 4326);
+    assert.ok(Number.isNaN(raster.bands[0][0]), "NoData DEM cell stays NaN");
+    assert.equal(raster.bands[0][1], 0, "hidden valid DEM cell is 0");
+    assert.equal(raster.bands[0][5], 1, "visible cell is 1");
+  });
+
+  it("encodes a georeferenced Cloud Optimized GeoTIFF readable by geotiff.js", async () => {
+    await initCogWasm(
+      fs.readFileSync(path.resolve("node_modules/geolibre-wasm/geolibre_wasm_bg.wasm")),
+    );
+    const dem = demOf(16, 12, (col, row) => (col === 0 && row === 0 ? Number.NaN : 120));
+    const result = computeViewshed(dem, CENTRE, 0, { curvature: false });
+
+    const cogBytes = await viewshedToCogBytes(result, dem);
+    assert.ok(cogBytes.length > 0);
+    const tiff = await fromArrayBuffer(new Uint8Array(cogBytes).buffer);
+    const image = await tiff.getImage();
+    assert.equal(image.getWidth(), 16);
+    assert.equal(image.getHeight(), 12);
+    assert.equal((image.getGeoKeys() as Record<string, unknown>).GeographicTypeGeoKey, 4326);
+    const bbox = image.getBoundingBox();
+    for (let i = 0; i < 4; i += 1) {
+      assert.ok(Math.abs(bbox[i] - dem.bbox[i]) < 1e-6, `bbox[${i}] mismatch`);
+    }
+    const rasters = await image.readRasters();
+    const band = rasters[0] as Float32Array;
+    assert.ok(Number.isNaN(band[0]), "NaN DEM cell is preserved as NaN in COG");
+    assert.equal(band[6 * 16 + 8], 1, "observer cell is 1");
   });
 });

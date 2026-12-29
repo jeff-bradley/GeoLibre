@@ -11,6 +11,7 @@ import {
   withoutUrlTokenParams,
 } from "@geolibre/core";
 import type { AddDataKind } from "../components/layout/add-data/types";
+import { googleSheetsCsvUrl } from "./google-sheets";
 
 /**
  * An Add Data source kind, or the id of an Add Data menu entry that opens its
@@ -70,6 +71,7 @@ export interface SniffedUrlMatch {
     | "streamingSensorThings"
     | "vectorFile"
     | "delimitedText"
+    | "googleSheets"
     | "gpx"
     | "video"
     | "pointCloud"
@@ -365,6 +367,18 @@ export function sniffDataUrl(raw: string): SniffedUrlMatch | null {
     };
   }
 
+  // 3b. Google Sheets, whose rows are read as CSV whichever page of the sheet
+  // the link opens. The form gets the link as pasted and finds the CSV itself.
+  if (googleSheetsCsvUrl(trimmed)) {
+    return {
+      kind: "delimited-text",
+      confidence: "high",
+      normalizedUrl: trimmed,
+      reasonKey: "googleSheets",
+      alternatives: [],
+    };
+  }
+
   // 4. Explicit file extensions (high confidence)
   if (hasExtension(pathname, [".pmtiles"])) {
     return {
@@ -463,8 +477,8 @@ export function sniffDataUrl(raw: string): SniffedUrlMatch | null {
 
   // 4b. Formats that open in a panel of their own. Each panel loads a URL but
   // opens empty, so the hub copies the URL to the clipboard for pasting there.
-  // LAS and LAZ download whole; COPC (`.copc.laz`) and EPT stream.
-  if (hasExtension(pathname, [".las", ".laz"]) || pathname.endsWith("/ept.json")) {
+  // LAS and LAZ download whole; COPC (`.copc.laz`), EPT and virtual point clouds (`.vpc`) stream.
+  if (hasExtension(pathname, [".las", ".laz", ".vpc"]) || pathname.endsWith("/ept.json")) {
     return {
       kind: "lidar",
       confidence: "high",

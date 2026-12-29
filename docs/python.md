@@ -376,7 +376,7 @@ m.on_layer_change(lambda e: print("layers", e["layerIds"]))
 | `add_planetary_computer(collection, item=, name=, datetime=, bbox=, preset=, assets=, expression=, rescale=, colormap=, max_cloud_cover=, visible=, opacity=)` | Add Microsoft Planetary Computer imagery by collection id: one STAC `item`, or without it a mosaic of every item matching `datetime` and `max_cloud_cover`. No credentials and no network access while authoring; the app's Planetary Computer panel builds and can restyle the layer (MapLibre renderer). |
 | `add_wms(endpoint, layers, name=, styles=, image_format=, transparent=, tile_size=, version=, crs=, bounds=, **style)` | Add a WMS layer (GetMap, tiled raster). `bounds` is `[west, south, east, north]`, needed for zoom-to-layer. `crs` defaults to `EPSG:3857`; for a server without Web Mercator pass a CRS it lists: preferably a geographic one (`EPSG:4326`, `EPSG:4258`, `EPSG:6706`, or `CRS:84` with `version="1.3.0"`), otherwise a projected `EPSG:<code>` such as `EPSG:25832`, which the desktop app warps from its EPSG tables. Only the desktop app redraws those tiles into Web Mercator: the web build and `to_html` pages still send the Web Mercator BBOX, so such a layer stays blank there. |
 | `add_wmts(url, name=, tile_size=, bounds=, **style)` | Add a WMTS layer from a tile URL template. |
-| `add_wfs(endpoint, type_name, name=, version=, output_format=, srs_name=, max_features=, **style)` | Add a WFS layer (GetFeature GeoJSON, fetched and inlined). |
+| `add_wfs(endpoint, type_name, name=, version=None, output_format=, srs_name=, max_features=, **style)` | Add a WFS layer (GetFeature GeoJSON, fetched and inlined). With an omitted or blank `version`, infer a form-supported version from the endpoint only when decoded `SERVICE` is absent, blank, or WFS; numeric `2.0`, `1.1`, and `1.0` patch variants are canonicalized, and other inferred values default to `2.0.0`. A nonblank explicit version is stripped and used as-is. |
 | `add_cog(url, name=, bands=, colormap=, rescale=, **style)` | Add a Cloud Optimized GeoTIFF (URL or a kernel-side local GeoTIFF path). |
 | `add_raster(source, name=, url=, bands=, colormap=, rescale=, array_args=, **style)` | Add a COG/GeoTIFF URL or path, or an xarray DataArray/Dataset (xarray needs `geolibre[raster]`). |
 | `add_lidar(url, name=None, **style)` | Add a LAS, LAZ, COPC or EPT point cloud by URL (COPC/EPT stream by level of detail). |
@@ -549,10 +549,30 @@ A field's `kind` decides how the value renders:
 | --- | --- |
 | `auto` (default) | Text, except an inline base64 raster data URL, which becomes a thumbnail. |
 | `text` | Text, with `prefix`/`suffix` applied. |
-| `number` | A localized number; `decimals`, `thousands`, `prefix`, `suffix`. |
+| `number` | A localized number; `decimals`, `thousands`, `prefix`, `suffix`, `rank`. |
 | `date` | A localized date; `date_format` is `date`, `datetime`, `time`, `iso`, or `year`. |
 | `link` | An `http(s)` value becomes a link, labelled `link_label`. |
 | `image` | An `http(s)` value or inline base64 raster data URL becomes a thumbnail. |
+
+`rank` on a `number` field adds where the feature stands among the layer's
+features under the value in the click popup, such as "12th highest of 67".
+`"highest"` makes the largest value 1st and `"lowest"` the smallest:
+
+```python
+m.add_geojson(
+    counties,
+    popup=[
+        "name",
+        {"field": "pop", "kind": "number", "thousands": True, "rank": "highest"},
+    ],
+)
+```
+
+Features that share a value share a place, and a feature with no number in the
+field is left out of the ranking. The app works the rank out from the layer's
+own features, so it shows on a layer that carries them, such as one added with
+`add_geojson` or `add_markers`, and not on a tile layer or one that loads only
+the features in view (`add_arcgis_layer`).
 
 ### Sizing the popup and its pictures
 

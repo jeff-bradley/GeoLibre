@@ -29,6 +29,12 @@ export interface GeoLibrePlugin {
   id: string;
   name: string;
   version: string;
+  /**
+   * Plugin API version or SemVer range this plugin supports (for example
+   * `"^1.0.0"` or `">=1.0.0 <2.0.0"`), checked separately from the GeoLibre
+   * application version before activation. Optional for backwards compatibility.
+   */
+  pluginApiVersion?: string;
   activeByDefault?: boolean;
   /**
    * Renderers this plugin supports. Defaults to `["maplibre"]`.
@@ -134,6 +140,9 @@ export interface GeoLibreRasterWindowReading {
 // An excerpt: the full interface, with every optional method, is in
 // packages/plugins/src/types.ts.
 export interface GeoLibreAppAPI {
+  // Canonical host plugin API version (for example "1.0.0"), independent of the
+  // GeoLibre application version. See "API versioning and deprecation policy".
+  getPluginApiVersion?: () => string;
   setBasemap: (styleUrl: string) => void;
   addGeoJsonLayer: (
     name: string,
@@ -206,6 +215,16 @@ export interface GeoLibreAppAPI {
     urlPrefix: string,
     headers: Record<string, string> | null
   ) => void;
+  setLayerCapabilities?: (
+    layerId: string,
+    capabilities: Partial<LayerCapabilityFlags>
+  ) => boolean;
+  setLayerPopup?: (layerId: string, popup: LayerPopupConfig | null) => boolean;
+  listLayerLibrary?: () => Promise<GeoLibreLayerLibraryItem[]>;
+  addLayerFromLibrary?: (
+    entryId: string,
+    options?: GeoLibreAddLayerFromLibraryOptions
+  ) => Promise<string>;
   addWmsLayer?: (name: string, options: GeoLibreWmsLayerOptions) => string;
   addWfsLayer?: (name: string, options: GeoLibreWfsLayerOptions) => Promise<string>;
   // Native client-side COG (reads the GeoTIFF directly; band/rescale/colormap/
@@ -382,6 +401,16 @@ export interface GeoLibreAppAPI {
   getDeckGL?: () => Promise<GeoLibreDeckGL>;
   // This plugin's layers on the shared interleaved deck.gl overlay (see below).
   setDeckLayers?: (layers: import("@deck.gl/core").Layer[]) => void;
+  // Record the live map to a video (see "Recording the map" below).
+  startMapRecording?: (options?: {
+    fps?: number;
+    title?: string;
+    caption?: string;
+    maxSeconds?: number;
+  }) => Promise<{
+    stop: () => Promise<GeoLibreMapRecording>;
+    finished: Promise<GeoLibreMapRecording>;
+  }>;
   getProj4?: () => Promise<typeof Proj4>;
   // The host's own maplibre-gl-lidar module (see "Point cloud layers" below).
   getMaplibreGlLidar?: () => Promise<typeof import("maplibre-gl-lidar")>;
@@ -710,6 +739,8 @@ Map control plugins can optionally expose `getMapControlPosition()` and `setMapC
 
 Plugins with serializable runtime settings can expose `getProjectState()` and `applyProjectState()` so GeoLibre can save and restore those settings in the project file. A wrapper should use these hooks to adapt upstream control APIs such as `getState()` without requiring every upstream package to implement a GeoLibre-specific interface.
 
+`applyProjectState()` is also called when only the map style was reloaded, such as after a basemap change. An active plugin then gets back what its own `getProjectState()` returns, not what the project last stored, so it can redraw the sources and layers the new style dropped. It is not called when `getProjectState()` returns `undefined`. Applying the state a plugin already has should therefore be safe to repeat.
+
 Plugins that render with deck.gl should call `app.getDeckGL()` (returns a promise) to obtain GeoLibre's own deck.gl modules — `core`, `layers`, `aggregationLayers`, `geoLayers`, `meshLayers`, and `mapbox` (a `mapbox.MapboxOverlay` you create yourself must use `interleaved: false`; for interleaved rendering use `app.setDeckLayers`, below). Render on the host's single deck.gl instance rather than bundling a second copy: deck.gl and luma.gl throw on a version mismatch and share global singletons, so a bundled copy fails to render. Call it with optional chaining (`app.getDeckGL?.()`) since a host variant may not ship deck.gl.
 
 To draw deck.gl layers in the map's depth buffer alongside Google 3D Tiles, COG rasters and GeoLibre's own Deck.gl layers, hand them to the host's shared interleaved overlay with `app.setDeckLayers(layers)`:
@@ -725,6 +756,27 @@ if (deck) {
 ```
 
 Each call replaces the plugin's previous list. Layers draw after the built-in producers, in the order given, are scoped to the calling plugin (one plugin cannot change another's), and are removed when the plugin deactivates. Do not create an interleaved `MapboxOverlay` of your own: deck.gl keeps one interleaved Deck per map, so a second overlay makes every other plugin's interleaved layers disappear (see #1149). Layer ids must be unique across the whole overlay (deck.gl matches layers by id alone), so prefix them with your plugin id; a layer whose id is already drawn by another plugin, by a built-in producer, or earlier in your own list is skipped with a warning. Where the renderer has no interleaved overlay (the ArcGIS 3D global view) the layers are kept but nothing is drawn.
+
+### Recording the map
+
+`app.startMapRecording(options)` records the live map to a video, with the same recorder as **Controls → Record video…**. It captures the map canvas, including layers drawn with `app.setDeckLayers`, but not HTML panels:
+
+```ts
+const recording = await app.startMapRecording?.({ title: "Morning peak", maxSeconds: 20 });
+if (recording) {
+  playMyAnimation(); // capture has begun
+  const { blob, extension } = await recording.finished; // or: await recording.stop()
+  await uploadSomewhere(blob, `peak.${extension}`);
+}
+```
+
+- **Options.** `fps` is 10 to 60 (default 30). `title` and `caption` are burned into the video. The recording stops by itself after `maxSeconds`: 60 by default, 1 to 120, because the video is held in memory (about 90 MB a minute).
+- **Ending.** A recording can end before the plugin calls `stop()`: after `maxSeconds`, when the user presses **Stop**, when the plugin deactivates, or when the map renderer changes. `finished` settles in every case: it resolves with the same `{ blob, mimeType, extension }` as `stop()` (which can still be called afterwards) when recording ends by any of those means, and both reject when recording fails partway, for example in the video encoder. The `blob` is empty when the recording ended before its first frame. The browser draws no frames in a hidden tab, so the picture stands still there while `maxSeconds` keeps running.
+- **Saving.** GeoLibre does not save the video; the plugin decides what to do with the `Blob`.
+- **Indicator.** While a plugin records, GeoLibre shows the plugin's name, the elapsed time, and a **Stop** button. The API has no option to hide it.
+- **One at a time.** The promise rejects while another recording runs, whether from a plugin or from the Record video dialog. It also rejects when the browser cannot record the map, when the recording is stopped before capture begins, and for a plugin that is not active.
+
+Sandboxed plugins do not have this method.
 
 ### Shared projection library
 
@@ -1220,12 +1272,17 @@ export interface GeoLibrePMTilesLayerOptions {
   beforeLayerId?: string; // insert beneath this layer
   metadata?: Record<string, unknown>; // provenance merged into layer.metadata
   headers?: Record<string, string>; // sent with the archive's range requests; see below
+  attribution?: string; // shown in the map's attribution control
 }
 
 const layerId = await app.addPMTilesLayer?.(
   "Project boundary",
   "https://tiles.example.org/boundaries/site-42.pmtiles",
-  { sourceLayers: ["boundary"], style: { fillColor: "#0f766e", fillOpacity: 0.2 } },
+  {
+    sourceLayers: ["boundary"],
+    style: { fillColor: "#0f766e", fillOpacity: 0.2 },
+    attribution: "Example Conservation Agency",
+  },
 );
 if (layerId) app.fitLayer?.(layerId);
 ```
@@ -1237,6 +1294,39 @@ For vector archives, `sourceLayers` defaults to all `vector_layers` in the archi
 GeoLibre merges `style` over its defaults after discarding unknown fields and incorrectly typed values. Out-of-range fill opacity and negative circle radii use the defaults. The outline takes `fillColor` unless `strokeColor` is set. Use this option to style the layer as it is added. `importLayerStyle` supports other layer formats.
 
 The call also rejects a blank or non-string `name`, an unreadable archive, invalid options, or a project switch while it reads the archive. The layer's `metadata.sourceKind` is `"pmtiles-url"`. GeoLibre removes the same render-routing keys as `addVectorTileLayer`, plus `controlArchiveId`, from `options.metadata`. The ArcGIS renderer supports MVT vector archives. An MLT archive can be added to the project for use in a renderer that supports it.
+
+### Layer capabilities, popups, and the Layer Library
+
+Plugins can finish configuring any layer they add with `setLayerCapabilities` and `setLayerPopup`, and can list or add entries from the deployment and user Layer Libraries with `listLayerLibrary` and `addLayerFromLibrary`:
+
+```typescript
+// Limit UI actions offered for a licensed layer (saved with the project).
+// Each call replaces the flags set before, so pass every flag you want to keep;
+// an unset flag goes back to the source's default. Only boolean flags are accepted
+// (never a server saved-view reference). Capabilities limit what the UI offers;
+// they are not access control.
+app.setLayerCapabilities?.(layerId, { export: false });
+
+// Configure (or pass null to clear) the layer's Identify popup.
+app.setLayerPopup?.(layerId, {
+  titleField: "name",
+  fields: [{ field: "designation", label: "Designation" }],
+});
+
+// List deployment entries first, then user ("My Data") entries, and add one.
+const items = (await app.listLayerLibrary?.()) ?? [];
+const entry = items.find((item) => item.origin === "deployment");
+if (entry) {
+  const addedId = await app.addLayerFromLibrary?.(entry.id, {
+    beforeLayerId: layerId,
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+}
+```
+
+- `setLayerCapabilities` and `setLayerPopup` both return `false` when no layer matches `layerId`, and throw on invalid argument types.
+- `listLayerLibrary` resolves once the deployment policy's Layer Library bundle (if configured) has finished loading or failed, returning deep copies so mutating an item does not alter store state.
+- `addLayerFromLibrary` runs the same add and plugin-restore path as the Browser panel, returning the new layer's live ID. It rejects on an unknown `entryId`, invalid headers, `headers` on an entry with no tile, archive or Zarr URL to send them to or one that isn't `https://` (tiles and archives may also use `http://` on a loopback host), or an entry whose features live only in a local file. As in the Browser panel, a layer whose data can't be read is still added: it stays in the Layers panel without drawing, and the console says why.
 
 ### Authenticated tile requests
 
@@ -1626,6 +1716,7 @@ export interface GeoLibreExternalNativeLayerRegistration {
     // see below
     setOpacity?: (opacity: number) => void;
     setVisibility?: (visible: boolean) => void;
+    restore?: (beforeId?: string) => void;
   };
 }
 ```
@@ -1644,16 +1735,21 @@ app.registerExternalNativeLayer?.({
   // The layer has no MapLibre paint properties, so GeoLibre must not offer
   // paint editors that cannot reach it.
   paintMode: "plugin",
-  // Optional: keep the Opacity sliders live by forwarding them to the layer.
+  // Optional: keep the Opacity sliders live and survive basemap style swaps.
   paintBridge: {
     setOpacity: (opacity) => layer.setOpacity(opacity),
     setVisibility: (visible) => layer.setActive(visible),
+    restore: (beforeId) => {
+      const map = app.getMap?.();
+      if (map && !map.getLayer(layer.id)) map.addLayer(layer, beforeId);
+    },
   },
 });
 ```
 
 - `paintMode: "plugin"` tells the Style panel that the plugin paints the layer. It then shows only the controls that actually apply — insert-below, zoom range, and (with a bridge) opacity — instead of raster brightness/saturation/contrast/hue sliders that silently do nothing. Visibility, reordering, and removal keep working from the Layers panel; MapLibre honors `visibility` and the zoom range on a custom layer.
-- `paintBridge` supplies the setters GeoLibre calls when the user changes opacity or visibility. Supplying `setOpacity` keeps the Opacity slider in both the Layers and Style panels; omitting it hides the slider rather than leaving an inert one. Supplying a bridge implies `paintMode: "plugin"`.
+- `paintBridge` supplies the setters GeoLibre calls when the user changes opacity or visibility, plus an optional `restore(beforeId)` hook called during layer sync when a full style swap (such as a basemap change) has removed a registered native layer from the map. Supplying `setOpacity` keeps the Opacity slider in both the Layers and Style panels; omitting it hides the slider rather than leaving an inert one. Supplying a bridge implies `paintMode: "plugin"`.
+- A style swap drops a custom layer without calling its `onRemove`, and `map.addLayer` calls its `onAdd` again. Make `onAdd` safe to run twice (release or reuse the earlier GL resources and map listeners), or build a fresh layer with the same id in `restore`. GeoLibre calls `restore` on each layer sync while a registered layer is missing, and pushes the current opacity and visibility once the layer is back.
 - The setters are called only when the value changes, not on every layer sync, and they are held outside the layer record (functions cannot be serialized into a project file). Re-register the layer after a project reload to restore the bridge, and call `unregisterExternalNativeLayer(id)` from `deactivate`.
 
 For Zarr specifically, prefer `addZarrLayer` above: the host's renderer already integrates with the panels, so no custom layer or bridge is needed.
@@ -1680,12 +1776,15 @@ app.openControlPanel?.("bookmark");
 ```
 
 Only `minimap` and `measure` accept options. `zoomOffset` is relative to the
-main map: a more negative value gives a wider overview. It defaults to `-4`;
-`width` and `height` default to `250` and `180` pixels and must be positive
-finite numbers. The zoom offset must also be finite. Calling
-`openControlPanel("minimap", options)` again updates the existing overview,
-retaining omitted options. The options survive basemap changes and reset when
-the Minimap is closed.
+main map: a more negative value gives a wider overview. It defaults to `-4`
+(clamped to `-12..4`); `width` (`140..600`) and `height` (`100..480`) default to
+`250` and `180` pixels and must be positive finite numbers. The zoom offset must
+also be finite. `minimap` also accepts `position` (`top-left`, `top-right`,
+`bottom-left`, `bottom-right`), `datasetMode` (`same`, `custom`, `basemap`),
+`layerIds` (layer ids rendered in `custom` mode), and `basemapStyleUrl` (an
+alternate overview basemap). Calling `openControlPanel("minimap", options)`
+again updates the existing overview, retaining omitted options. The options
+survive basemap changes and reset when the Minimap is closed.
 
 Both take `collapsed: true` to show only the control's on-map button. For
 Measure that also leaves the tool idle, so map clicks do not place points until
@@ -2149,6 +2248,7 @@ If instead you want a plugin compiled into the main JS bundle (no `plugin.json`,
   "name": "Example Plugin",
   "version": "0.1.0",
   "entry": "dist/index.js",
+  "pluginApiVersion": "^1.0.0",
   "description": "Optional short description",
   "style": "dist/style.css",
   "engines": ["maplibre", "cesium"],
@@ -2156,7 +2256,7 @@ If instead you want a plugin compiled into the main JS bundle (no `plugin.json`,
 }
 ```
 
-The `entry` file must export a `GeoLibrePlugin` as either the default export or a named `plugin` export. The exported plugin `id`, `name`, and `version` must match `plugin.json`. The entry must be a self-contained `.js` or `.mjs` bundle because relative module imports inside the zip are not resolved by this first loader. The optional `engines` array declares which of GeoLibre's four map renderers the plugin supports (`"maplibre" | "mapbox" | "cesium" | "arcgis"`, defaulting to `["maplibre"]`). Plugins supporting the native globe add `"cesium"`: either with a globe-native branch, or by staying on the store and the Style Spec surface the globe's control host records (see "Plugin controls" in [the Cesium renderer](cesium-renderer.md)); plugins that stay on the Style Spec surface can add `"mapbox"` (see [Supporting the Mapbox renderer](#supporting-the-mapbox-renderer)); and plugins with an ArcGIS-native adapter can add `"arcgis"` (see the [ArcGIS renderer](arcgis-renderer.md)). The host suspends a plugin when the selected engine is not in this list and restores it when a compatible engine becomes active.
+The `entry` file must export a `GeoLibrePlugin` as either the default export or a named `plugin` export. The exported plugin `id`, `name`, and `version` must match `plugin.json`. If both `plugin.json` and the exported plugin declare `pluginApiVersion`, they must match; otherwise `plugin.json`'s value is copied onto the loaded plugin. The optional `pluginApiVersion` field declares the plugin API version or SemVer range the plugin supports (for example `"^1.0.0"` or `">=1.0.0 <2.0.0"`), separate from the marketplace's `minGeoLibreVersion` application version check. Before loading or activating the plugin, GeoLibre compares `pluginApiVersion` against the host's `PLUGIN_API_VERSION` and refuses incompatible plugins with an error naming the plugin, its declared API version or range, and the host's plugin API version. See [API versioning and deprecation policy](#api-versioning-and-deprecation-policy) for details. The entry must be a self-contained `.js` or `.mjs` bundle because relative module imports inside the zip are not resolved by this first loader. The optional `engines` array declares which of GeoLibre's four map renderers the plugin supports (`"maplibre" | "mapbox" | "cesium" | "arcgis"`, defaulting to `["maplibre"]`). Plugins supporting the native globe add `"cesium"`: either with a globe-native branch, or by staying on the store and the Style Spec surface the globe's control host records (see "Plugin controls" in [the Cesium renderer](cesium-renderer.md)); plugins that stay on the Style Spec surface can add `"mapbox"` (see [Supporting the Mapbox renderer](#supporting-the-mapbox-renderer)); and plugins with an ArcGIS-native adapter can add `"arcgis"` (see the [ArcGIS renderer](arcgis-renderer.md)). The host suspends a plugin when the selected engine is not in this list and restores it when a compatible engine becomes active.
 
 External plugin entries are executed with `import(URL.createObjectURL(...))`, which is why the desktop CSP in `tauri.conf.json` includes `blob:` in `script-src`. Removing `blob:` from `script-src` breaks external plugin loading. Combined with `'unsafe-eval'`, this means code that can create a blob URL can execute scripts, which is acceptable because external plugins are trusted local files installed by the user.
 
@@ -2205,6 +2305,7 @@ a `plugins` array, of entries:
       "manifestUrl": "https://example.com/example-plugin/plugin.json",
       "categories": ["Example"],
       "minGeoLibreVersion": "1.0.0",
+      "pluginApiVersion": "^1.0.0",
       "publishableSettings": ["search"],
       "bundleSha256": "3f5c…(64 hex characters)"
     }
@@ -2212,7 +2313,7 @@ a `plugins` array, of entries:
 }
 ```
 
-`id`, `name`, `version`, and `manifestUrl` are required; the rest are optional. A relative `manifestUrl` is resolved against the registry location, so a plugin hosted alongside the registry (e.g. `sample/plugin.json`) can be listed with a relative path. `minGeoLibreVersion` gates installation against the running app version. `publishableSettings` is optional and lets a plugin's project state (`getProjectState()`) survive "Strip credentials" and shared or exported projects. By default an external plugin's whole state is dropped there and counted as credential-bearing, because it can hold anything. List the top-level state keys that are safe to publish (`["search", "filters"]`), or use `true` to keep the whole state. The declaration is reviewed with the registry entry and is never read from a project file. What is kept is still scrubbed for credential-named fields and credentialed URLs, and a registry entry cannot widen a built-in plugin's list. Keep secrets out of those keys; use `app.credentials` for them.
+`id`, `name`, `version`, and `manifestUrl` are required; the rest are optional. A relative `manifestUrl` is resolved against the registry location, so a plugin hosted alongside the registry (e.g. `sample/plugin.json`) can be listed with a relative path. `minGeoLibreVersion` gates installation against the running GeoLibre application version, while `pluginApiVersion` gates installation, updates, and activation independently against the host plugin API version (`PLUGIN_API_VERSION`). Both checks must pass when both fields are declared. `publishableSettings` is optional and lets a plugin's project state (`getProjectState()`) survive "Strip credentials" and shared or exported projects. By default an external plugin's whole state is dropped there and counted as credential-bearing, because it can hold anything. List the top-level state keys that are safe to publish (`["search", "filters"]`), or use `true` to keep the whole state. The declaration is reviewed with the registry entry and is never read from a project file. What is kept is still scrubbed for credential-named fields and credentialed URLs, and a registry entry cannot widen a built-in plugin's list. Keep secrets out of those keys; use `app.credentials` for them.
 
 `bundleSha256` is optional: the lowercase hex SHA-256 of the published bundle, computed the way `computePluginBundleHash` in `plugin-integrity.ts` does (SHA-256 of the entry, SHA-256 of the style or of an empty string, then SHA-256 of the two digests). The hosted registry generates it for every plugin it serves. When an entry has one, installing it from the marketplace or a `?plugin=` deep link pins that hash before the URL is installed, so the first load checks the downloaded code against the reviewed hash instead of trusting whatever the URL serves first; a mismatch is held back like any changed bundle. The Update action likewise refuses a download that doesn't match, before evaluating it. An entry without `bundleSha256` keeps the trust-on-first-use pin.
 
@@ -2223,6 +2324,54 @@ Curate the registry and host plugin bundles in the [opengeos/geolibre-plugins](h
 Externally loaded plugins (registry installs, zips, manifest URLs, and bundled drop-ins) are listed together in a **Plugins → Installed** submenu at the bottom of the Plugins menu, sorted alphabetically by display name, rather than mixed into the built-in entries. The submenu appears only when at least one external plugin is loaded and ends with a **Manage Plugins…** shortcut. A plugin that also registers its own top-level menu (see [Toolbar menus](#toolbar-menus)) keeps its Installed entry too.
 
 Uninstalling prompts for confirmation, then unregisters the plugin at runtime (deactivating any active map control) so the Plugins menu updates without a reload. When a registry entry advertises a newer `version` than the loaded plugin, the marketplace shows an Update action that re-fetches the manifest URL and re-registers the published version in place; the new version is fetched and validated before the old one is removed, so a failed update leaves the installed plugin intact.
+
+### API versioning and deprecation policy
+
+GeoLibre versions its plugin API contract independently from the GeoLibre application version. The host exports the canonical SemVer constant `PLUGIN_API_VERSION` (currently `"1.1.0"`) from `@geolibre/plugins` and `@geolibre/plugins/runtime`, and exposes it to plugins at runtime via `app.getPluginApiVersion?.()`.
+
+#### Why plugin API versioning is separate from `minGeoLibreVersion`
+
+- `minGeoLibreVersion` sets a minimum GeoLibre application release (for example when a plugin relies on an app-level renderer improvement or bug fix).
+- `pluginApiVersion` declares which plugin API contract version or SemVer range the plugin supports (for example `"^1.0.0"` or `">=1.0.0 <2.0.0"`).
+- Application releases frequently add UI or processing features without breaking plugins, while a future breaking plugin API change cannot be inferred reliably from a minimum app version alone.
+- Both fields are evaluated independently. When both are declared, both must be satisfied. Omitting `pluginApiVersion` remains allowed for backwards compatibility with legacy plugins, though external plugins are strongly encouraged to declare it.
+
+#### Supported `pluginApiVersion` range syntax
+
+`pluginApiVersion` accepts a trimmed SemVer 2.0.0 version or range (up to 128 characters):
+
+- Exact version: `"1.0.0"`, `"=1.0.0"`
+- Caret range (recommended): `"^1.0.0"` (compatible within the same major version, `>=1.0.0 <2.0.0`)
+- Tilde range: `"~1.2.0"` (patch updates within a minor version, `>=1.2.0 <1.3.0`)
+- Comparators and space-separated AND sets: `">=1.0.0 <2.0.0"`
+- Wildcards and partial versions: `"1.x"`, `"1.2.*"`, `"*"`
+- Hyphen ranges: `"1.0.0 - 1.5.0"`
+- OR ranges: `"^1.0.0 || ^2.0.0"`
+
+Malformed declarations are rejected during manifest validation and flagged in the plugin marketplace.
+
+#### Compatibility enforcement
+
+GeoLibre checks `pluginApiVersion` against the host `PLUGIN_API_VERSION` at three points:
+
+1. **Marketplace and `?plugin=` deep links:** incompatible registry entries are flagged in Manage Plugins (with Install and Update disabled) and skipped in `?plugin=` links, naming the plugin, its declared API version or range, and the host plugin API version.
+2. **External plugin installation and loading:** `.zip` archive installs, manifest URL loads, directory scans, and in-place updates verify `pluginApiVersion` before evaluating plugin code or spawning a sandboxed worker/iframe.
+3. **Before activation:** `PluginManager.activate()` and project-state restore compare `plugin.pluginApiVersion` against `app.getPluginApiVersion?.() ?? PLUGIN_API_VERSION` before invoking `plugin.activate(app)`. Incompatible plugins are never activated and fail with `PluginApiIncompatibleError` (a localized error naming the plugin, its declared API version or range, and the host plugin API version).
+
+#### Semantic versioning guarantees
+
+`PLUGIN_API_VERSION` follows SemVer 2.0.0:
+
+- **Major (`X.0.0`):** Breaking changes to `GeoLibreAppAPI`, `GeoLibrePlugin`, manifest semantics, or sandbox RPC contracts (such as removing deprecated members, changing required parameter or return types, or altering lifecycle invariants).
+- **Minor (`1.X.0`):** Backwards-compatible additions (new optional methods on `GeoLibreAppAPI`, new optional manifest fields, or new optional hooks). Plugins declaring `"^1.0.0"` keep running unchanged; plugins that rely on an API added in `1.2.0` should declare `"^1.2.0"` (or feature-detect optional methods on older hosts).
+- **Patch (`1.0.X`):** Backwards-compatible bug fixes and documentation or behavioral clarifications that preserve the public contract.
+
+#### Deprecation policy
+
+1. **Notice before removal:** Any public plugin API member or manifest field scheduled for removal or an incompatible change is marked `@deprecated` in `packages/plugins/src/types.ts` and documented in `docs/plugin-api.md` together with its replacement.
+2. **Deprecation window:** Deprecated members remain functional for the remainder of the current major `PLUGIN_API_VERSION` series, spanning at least one minor API release and a minimum of 6 months before removal.
+3. **Removal only on major bumps:** Deprecated members are removed only when incrementing the major component of `PLUGIN_API_VERSION` (for example `1.x` to `2.0.0`). On a major bump, plugins declaring `"^1.0.0"` are refused cleanly before activation with an explicit compatibility error rather than failing mid-execution.
+4. **No automated migration:** GeoLibre does not automatically rewrite or migrate external plugin code across major API versions; plugin authors update their plugins and `pluginApiVersion` declarations when targeting a new major plugin API release.
 
 ## Assistant tools
 

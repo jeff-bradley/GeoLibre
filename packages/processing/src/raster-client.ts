@@ -1,3 +1,9 @@
+import {
+  earthLengthToBody,
+  getActiveEllipsoid,
+  getEllipsoid,
+  type Ellipsoid,
+} from "@geolibre/core/worker-safe";
 import { fromArrayBuffer, writeArrayBuffer } from "geotiff";
 import type { FeatureCollection } from "geojson";
 import type { RasterToolId } from "./raster-tools";
@@ -14,10 +20,12 @@ import {
   epsgDefinition,
   geojsonEpsg,
   geojsonFeatures,
+  isWebMercatorRaster,
   mapGeometry,
   rasterCrsDefinition,
   rasterEpsg,
   toNorthUp,
+  WEB_MERCATOR_RADIUS,
 } from "./raster-geo";
 import { interpolatePoints } from "./raster-interpolate";
 import { dualPolRgb, floodMap, sarDbConvert, speckleFilter } from "./raster-sar";
@@ -438,6 +446,16 @@ const DEGREES_PER_ANGULAR_UNIT: Record<number, number> = {
 };
 
 /**
+ * Cell size on the ground for each row of a raster, from north to south. That
+ * is also the order for a south-up raster, because the terrain tools turn it
+ * north-up before they use the sizes.
+ */
+export interface CellSizeByRow {
+  resX: Float64Array;
+  resY: Float64Array;
+}
+
+/**
  * Terrain gradients compare elevation (metres) against horizontal distance, so
  * their denominators must be metres. Rasters stored in a geographic CRS (the
  * distribution format of SRTM/AW3D30/Copernicus DEM) have cell sizes in
@@ -445,18 +463,42 @@ const DEGREES_PER_ANGULAR_UNIT: Record<number, number> = {
  * default scale for lat/long DEMs) plus a cos(latitude) correction on the
  * east-west axis, where a degree of longitude shrinks away from the equator.
  * Without this, slope on a 4326 DEM comes back ~111,320x too steep and
- * saturates at 90 degrees.
+ * saturates at 90 degrees. The length of a degree is the active body's: a
+ * lunar one is 3.7 times shorter than the Earth's.
+ *
+ * Web Mercator metres are not ground metres either: a cell is 1/cos(latitude)
+ * times as long on the map as on the ground, so at 60 degrees a slope would
+ * come back half as steep as it is. The global DEM download writes such files.
+ *
+ * Both depend on the latitude, so every row gets its own cell size. In a DEM of
+ * the whole world the middle latitude is the equator, where nothing is scaled.
  */
-function gradientResolutions(input: RasterData): {
-  resX: number;
-  resY: number;
-} {
+function gradientResolutions(
+  input: RasterData,
+  ellipsoid: Ellipsoid = getActiveEllipsoid(),
+): CellSizeByRow {
+  const { height } = input;
   const geoKeys = input.geoKeys ?? {};
   const modelType = geoKeys.GTModelTypeGeoKey as number | undefined;
   const isGeographic =
     modelType === 2 || (modelType == null && geoKeys.GeographicTypeGeoKey != null);
+  const resX = new Float64Array(height).fill(input.resX);
+  const resY = new Float64Array(height).fill(input.resY);
+  // North-up GeoTIFFs put originY on the top (northern) edge; south-up rasters
+  // (flipY) put it on the southern edge.
+  const northY = input.flipY ? input.originY + height * input.resY : input.originY;
+  const rowY = (row: number) => northY - (row + 0.5) * input.resY;
   if (!isGeographic) {
-    return { resX: input.resX, resY: input.resY };
+    if (!isWebMercatorRaster(input)) return { resX, resY };
+    // The map's metres are the Earth's, whatever body the raster shows.
+    const bodyScale = ellipsoid.semiMajorAxisMeters / WEB_MERCATOR_RADIUS;
+    for (let row = 0; row < height; row += 1) {
+      // cos(latitude) is 1 / cosh(y / R) here.
+      const groundScale = bodyScale / Math.cosh(rowY(row) / WEB_MERCATOR_RADIUS);
+      resX[row] *= groundScale;
+      resY[row] *= groundScale;
+    }
+    return { resX, resY };
   }
   const unitKey = geoKeys.GeogAngularUnitsGeoKey as number | undefined;
   const degreesPerUnit = unitKey == null ? 1 : DEGREES_PER_ANGULAR_UNIT[unitKey];
@@ -467,18 +509,15 @@ function gradientResolutions(input: RasterData): {
       `Unsupported geographic angular unit (GeogAngularUnitsGeoKey ${unitKey}). Convert the raster or use the sidecar (rasterio/GDAL) engine instead.`,
     );
   }
-  // North-up GeoTIFFs put originY on the top (northern) edge; south-up rasters
-  // (flipY) put it on the southern edge, so the mid-latitude sign follows flipY.
-  const halfSpan = (input.height * input.resY) / 2;
-  const midLat =
-    (input.flipY ? input.originY + halfSpan : input.originY - halfSpan) * degreesPerUnit;
-  // Clamped so near-polar extents (cos -> 0) cannot collapse the east-west
-  // denominators to zero; at the clamp the correction is meaningless anyway.
-  const lonScale = Math.max(Math.cos((midLat * Math.PI) / 180), 1e-4);
-  return {
-    resX: input.resX * degreesPerUnit * METERS_PER_DEGREE_LAT * lonScale,
-    resY: input.resY * degreesPerUnit * METERS_PER_DEGREE_LAT,
-  };
+  const metersPerUnit = degreesPerUnit * earthLengthToBody(METERS_PER_DEGREE_LAT, ellipsoid);
+  for (let row = 0; row < height; row += 1) {
+    // Clamped so rows at a pole (cos -> 0) cannot collapse the east-west
+    // denominators to zero; at the clamp the correction is meaningless anyway.
+    const lonScale = Math.max(Math.cos(rowY(row) * degreesPerUnit * DEG), 1e-4);
+    resX[row] *= metersPerUnit * lonScale;
+    resY[row] *= metersPerUnit;
+  }
+  return { resX, resY };
 }
 
 export interface HillshadeParams {
@@ -491,7 +530,7 @@ export interface HillshadeParams {
 export function hillshade(
   input: RasterData,
   params: HillshadeParams,
-  resolvedRes?: { resX: number; resY: number },
+  resolvedRes?: CellSizeByRow,
   rowRange?: { start: number; end: number },
 ): RasterData {
   input = toNorthUp(input);
@@ -520,8 +559,8 @@ export function hillshade(
         out[i] = TERRAIN_NODATA;
         continue;
       }
-      const dzdx = gradX(win, resX) * zFactor;
-      const dzdy = gradY(win, resY) * zFactor;
+      const dzdx = gradX(win, resX[row]) * zFactor;
+      const dzdy = gradY(win, resY[row]) * zFactor;
       const slopeRad = Math.atan(Math.sqrt(dzdx * dzdx + dzdy * dzdy));
       let aspectRad: number;
       if (dzdx !== 0) {
@@ -561,7 +600,7 @@ export interface SlopeParams {
 export function slope(
   input: RasterData,
   params: SlopeParams,
-  resolvedRes?: { resX: number; resY: number },
+  resolvedRes?: CellSizeByRow,
   rowRange?: { start: number; end: number },
 ): RasterData {
   input = toNorthUp(input);
@@ -584,8 +623,8 @@ export function slope(
         out[i] = TERRAIN_NODATA;
         continue;
       }
-      const dzdx = gradX(win, resX) * zFactor;
-      const dzdy = gradY(win, resY) * zFactor;
+      const dzdx = gradX(win, resX[row]) * zFactor;
+      const dzdy = gradY(win, resY[row]) * zFactor;
       const rise = Math.sqrt(dzdx * dzdx + dzdy * dzdy);
       out[i] = percent ? rise * 100 : Math.atan(rise) / DEG;
     }
@@ -609,7 +648,7 @@ export function slope(
  */
 export function aspect(
   input: RasterData,
-  resolvedRes?: { resX: number; resY: number },
+  resolvedRes?: CellSizeByRow,
   rowRange?: { start: number; end: number },
 ): RasterData {
   input = toNorthUp(input);
@@ -630,8 +669,8 @@ export function aspect(
         out[i] = TERRAIN_NODATA;
         continue;
       }
-      const dzdx = gradX(win, resX);
-      const dzdy = gradY(win, resY);
+      const dzdx = gradX(win, resX[row]);
+      const dzdy = gradY(win, resY[row]);
       if (dzdx === 0 && dzdy === 0) {
         out[i] = TERRAIN_NODATA; // flat: no aspect, masked by the renderer
         continue;
@@ -1048,6 +1087,7 @@ export function runRasterToolClient(
   input: RasterData,
   parameters: Record<string, unknown>,
   additionalInputs?: Record<string, RasterData>,
+  ellipsoid?: Ellipsoid,
 ): ClientRasterResult {
   const messages: string[] = [
     `Loaded raster: ${input.width}×${input.height}, ${input.bands.length} band(s).`,
@@ -1069,20 +1109,28 @@ export function runRasterToolClient(
   let raster: RasterData;
   switch (toolId) {
     case "hillshade":
-      raster = hillshade(input, {
-        azimuth: num("azimuth", 315),
-        altitude: num("altitude", 45),
-        z_factor: num("z_factor", 1),
-      });
+      raster = hillshade(
+        input,
+        {
+          azimuth: num("azimuth", 315),
+          altitude: num("altitude", 45),
+          z_factor: num("z_factor", 1),
+        },
+        ellipsoid ? gradientResolutions(input, ellipsoid) : undefined,
+      );
       break;
     case "slope":
-      raster = slope(input, {
-        units: (parameters.units as "degrees" | "percent") ?? "degrees",
-        z_factor: num("z_factor", 1),
-      });
+      raster = slope(
+        input,
+        {
+          units: (parameters.units as "degrees" | "percent") ?? "degrees",
+          z_factor: num("z_factor", 1),
+        },
+        ellipsoid ? gradientResolutions(input, ellipsoid) : undefined,
+      );
       break;
     case "aspect":
-      raster = aspect(input);
+      raster = aspect(input, ellipsoid ? gradientResolutions(input, ellipsoid) : undefined);
       break;
     case "clip-extent":
       raster = clipByExtent(input, {
@@ -1286,6 +1334,8 @@ export interface StripStreamedRasterOptions {
    * single-raster tools, so passing non-empty secondary rasters throws.
    */
   rasters?: Record<string, RasterData>;
+  /** Planetary body id captured for this run (defaults to the active body). */
+  ellipsoidId?: string;
 }
 
 const MAX_STRIP_BLOCK_CACHE_BYTES = 64 * 1024 * 1024;
@@ -1367,6 +1417,8 @@ export async function runRasterToolStripStreamed(
   parameters: Record<string, unknown>,
   options: StripStreamedRasterOptions = {},
 ): Promise<Extract<ClientToolResult, { kind: "raster" }>> {
+  const ellipsoid =
+    options.ellipsoidId !== undefined ? getEllipsoid(options.ellipsoidId) : getActiveEllipsoid();
   const hasSecondaryRasters = Boolean(options.rasters && Object.keys(options.rasters).length > 0);
   if (!supportsStripStreamedRaster(toolId, hasSecondaryRasters)) {
     throw new Error(
@@ -1470,7 +1522,7 @@ export async function runRasterToolStripStreamed(
   let focalStatistic: FocalStatistic = "mean";
   let sarDirection: "to-db" | "to-linear" | string | undefined;
   let sarQuantity: "power" | "amplitude" | string | undefined;
-  let resolvedTerrainRes: { resX: number; resY: number } | undefined;
+  let resolvedTerrainRes: CellSizeByRow | undefined;
 
   const fullMetaGrid: RasterData = {
     bands: [],
@@ -1490,7 +1542,7 @@ export async function runRasterToolStripStreamed(
     case "hillshade":
       samples = [0];
       haloRows = 1;
-      resolvedTerrainRes = gradientResolutions(fullMetaGrid);
+      resolvedTerrainRes = gradientResolutions(fullMetaGrid, ellipsoid);
       hsAzimuth = num("azimuth", 315);
       hsAltitude = num("altitude", 45);
       hsZFactor = num("z_factor", 1);
@@ -1498,14 +1550,14 @@ export async function runRasterToolStripStreamed(
     case "slope":
       samples = [0];
       haloRows = 1;
-      resolvedTerrainRes = gradientResolutions(fullMetaGrid);
+      resolvedTerrainRes = gradientResolutions(fullMetaGrid, ellipsoid);
       slopeUnits = (parameters.units as "degrees" | "percent") ?? "degrees";
       slopeZFactor = num("z_factor", 1);
       break;
     case "aspect":
       samples = [0];
       haloRows = 1;
-      resolvedTerrainRes = gradientResolutions(fullMetaGrid);
+      resolvedTerrainRes = gradientResolutions(fullMetaGrid, ellipsoid);
       break;
     case "reclassify": {
       const band1 = num("band", 1);
@@ -1720,6 +1772,11 @@ export async function runRasterToolStripStreamed(
       end: coreStartRow + coreRowCount,
     };
 
+    const stripTerrainRes = resolvedTerrainRes && {
+      resX: resolvedTerrainRes.resX.subarray(readY0, readY1),
+      resY: resolvedTerrainRes.resY.subarray(readY0, readY1),
+    };
+
     let stripOut: RasterData;
     switch (toolId) {
       case "hillshade":
@@ -1730,7 +1787,7 @@ export async function runRasterToolStripStreamed(
             altitude: hsAltitude,
             z_factor: hsZFactor,
           },
-          resolvedTerrainRes,
+          stripTerrainRes,
           coreRowRange,
         );
         break;
@@ -1741,14 +1798,14 @@ export async function runRasterToolStripStreamed(
             units: slopeUnits,
             z_factor: slopeZFactor,
           },
-          resolvedTerrainRes,
+          stripTerrainRes,
           coreRowRange,
         );
         break;
       case "aspect":
         stripOut = aspect(
           { ...stripRaster, bands: [orientedBands[0]] },
-          resolvedTerrainRes,
+          stripTerrainRes,
           coreRowRange,
         );
         break;
@@ -1839,6 +1896,8 @@ export interface ClientToolRunOptions {
   onProgress?: (progress: ClientToolProgress) => void;
   /** Number of output rows per strip when streaming raw GeoTIFF bytes. */
   stripRows?: number;
+  /** Planetary body id captured for this run (defaults to the active body). */
+  ellipsoidId?: string;
 }
 
 /**
@@ -1863,12 +1922,15 @@ export async function runRasterToolClientAsync(
   parameters: Record<string, unknown>,
   options: ClientToolRunOptions = {},
 ): Promise<ClientToolResult> {
+  const ellipsoid =
+    options.ellipsoidId !== undefined ? getEllipsoid(options.ellipsoidId) : getActiveEllipsoid();
   if (!inputs.raster && inputs.primaryBytes) {
     const hasSecondaries = Boolean(inputs.rasters && Object.keys(inputs.rasters).length > 0);
     if (supportsStripStreamedRaster(toolId, hasSecondaries)) {
       return runRasterToolStripStreamed(toolId, inputs.primaryBytes, parameters, {
         onProgress: options.onProgress,
         stripRows: options.stripRows,
+        ellipsoidId: ellipsoid.id,
       });
     }
     const decoded = await readRasterData(inputs.primaryBytes);
@@ -1880,6 +1942,7 @@ export async function runRasterToolClientAsync(
       requireRaster(inputs, toolId),
       parameters,
       inputs.rasters,
+      ellipsoid,
     );
     return { kind: "raster", raster, bytes, messages, detailMessages };
   }
@@ -2093,7 +2156,7 @@ export async function runRasterToolClientAsync(
           // The projection's own area distortion, via its inverse.
           try {
             const inverse = await crsTransform(definition, "EPSG:4326");
-            const projected = projectedAreaScale(existing, inverse, metersPerUnit);
+            const projected = projectedAreaScale(existing, inverse, metersPerUnit, ellipsoid);
             areaScale = projected.scaleAt;
             if (projected.failedNodes > 0) {
               extra.push(
@@ -2128,7 +2191,14 @@ export async function runRasterToolClientAsync(
           );
         }
       }
-      const out = cutFill(existing, surface, p as CutFillParams, metersPerUnit, areaScale);
+      const out = cutFill(
+        existing,
+        surface,
+        p as CutFillParams,
+        metersPerUnit,
+        areaScale,
+        ellipsoid,
+      );
       return {
         ...rasterResult(out.raster, [...extra, ...out.messages]),
         cutFill: out.summary,

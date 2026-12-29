@@ -14,6 +14,7 @@ export * from "./wms-tile-response";
 export * from "./wmts-capabilities";
 export * from "./diagram";
 export * from "./marker-shape";
+export * from "./value-arrow";
 export * from "./hyperlink";
 export * from "./photo";
 export * from "./ellipsoids";
@@ -47,9 +48,12 @@ export * from "./external-native-paint";
 export * from "./attribute-form";
 export * from "./qgis-expression";
 export * from "./layer-descriptive-metadata";
+export * from "./layer-connection";
 export * from "./map-click-claims";
 export * from "./popup";
+export * from "./popup-rank";
 export * from "./compare";
+export * from "./similar-features";
 export * from "./joins";
 export * from "./virtual-fields";
 export * from "./quick-filters";
@@ -78,6 +82,7 @@ export * from "./layer-style-clipboard";
 export * from "./layer-style-file";
 export * from "./layers-file";
 export * from "./layer-groups";
+export * from "./secondary-pane";
 export * from "./pixel-format";
 export * from "./processing-output-status";
 export * from "./s3";
@@ -104,7 +109,9 @@ export {
 } from "./storymap-io";
 export {
   clearHistory,
+  runQuietly,
   withoutHistory,
+  type WithoutHistoryOptions,
   canRedoProjectRestore,
   canUndoProjectRestore,
   DEFAULT_COLLABORATION_STATE,
@@ -119,6 +126,7 @@ export {
   setHistoryDelegate,
   type HistoryDelegate,
   reserveLayerSourceRemoval,
+  subscribeHistoryStep,
   subscribeProjectRestoreHistory,
   redo,
   undo,
@@ -132,6 +140,7 @@ export {
   type GpsStatusFix,
   type NetworkToolKind,
   type RasterToolKind,
+  type SimilarFeaturesReference,
   type StatisticsToolKind,
   type VectorToolKind,
 } from "./store";
@@ -210,6 +219,7 @@ export {
   setGeocodingFetch,
   setGeocodingTokenProvider,
   geocoderSupportsReverse,
+  geocoderSupportsBoundsFilter,
   geocoderSupportsSuggest,
   selectedGeocodingLocator,
   normalizeArcGISLocatorUrl,
@@ -225,7 +235,11 @@ export {
   type GeocodingProviderId,
   type GeocodingPreferenceInput,
   normalizeGeocodeBbox,
+  normalizeSearchBounds,
+  geocodeBboxesIntersect,
+  isGeocodeMatchInBounds,
   type GeocodeBbox,
+  type SearchBoundsStatus,
   type GeocodeMatch,
   type GeocodeSuggestion,
   type GeocodeStatus,
@@ -339,12 +353,17 @@ export {
 export { localFileName, uniqueImportedLayerName } from "./file-name";
 export {
   datumShiftFor,
+  datumShiftInfoFor,
+  datumShiftInfoForWkt,
   installCogTilerDatumShift,
   withDatumShift,
   normalizeProj4Definition,
   withGeoKeysDatumShift,
   withWktDatumShift,
+  type DatumShiftInfo,
+  type DatumShiftMethod,
 } from "./datum-shift";
+export * from "./crs-transform";
 
 export {
   convertTiffYCbCrToRgb,
@@ -364,3 +383,22 @@ export * from "./print-layout-tokens";
 export * from "./embedding-analytics";
 export * from "./change-detection";
 export * from "./zarr-selector";
+export * from "./local-only";
+export {
+  normalizeSearchText,
+  prepareFuzzyQuery,
+  passesFuzzyPrefilter,
+  damerauLevenshtein,
+  scorePreparedFuzzyText,
+  scoreFuzzyText,
+  haversineKm,
+  scoreSpatialFuzzy,
+  rankFuzzyItems,
+  type FuzzyMatchKind,
+  type FuzzyScoreResult,
+  type PreparedFuzzyQuery,
+  type SpatialFuzzyOptions,
+  type SpatialFuzzyScoreResult,
+  type RankFuzzyOptions,
+  type RankedFuzzyItem,
+} from "./fuzzy-match";

@@ -4,35 +4,36 @@
  */
 
 import type { MapEngine } from "@geolibre/map";
-import type { RefObject } from "react";
+import { Suspense, type RefObject } from "react";
 import type { useCommentTool } from "../../comments/useCommentTool";
-import type { useDiagnosticsSnapshot } from "../../../lib/diagnostics";
+import type { GpsTrackRecoveryController } from "../../../hooks/useGpsTrackRecovery";
 import type { useProjectHistory } from "../../../hooks/useProjectHistory";
 import type { useProjectPluginTrust } from "../../../hooks/usePlugins";
 import type { usePluginDeepLink } from "../../../hooks/desktop-shell/usePluginDeepLink";
 import { AddCommentDialog } from "../../comments/AddCommentDialog";
-import { StoryMapPanel } from "../../storymap/StoryMapPanel";
-import { StoryMapPresenter } from "../../storymap/StoryMapPresenter";
+import { CrsTransformWarningDialog } from "../../crs/CrsTransformWarningDialog";
 import { CreationTemplateDialog } from "../CreationTemplateDialog";
 import { CredentialStorageWarning } from "../CredentialStorageWarning";
 import { DesktopShellProcessingDialogs } from "../DesktopShellProcessingDialogs";
-import { DiagnosticsDialog } from "../DiagnosticsDialog";
 import { FileDropOverlay } from "../FileDropOverlay";
 import { FileNamePromptDialog } from "../FileNamePromptDialog";
-import { ProjectHistoryDialog } from "../ProjectHistoryDialog";
+import { GpsTrackRecoveryDialog } from "../GpsTrackRecoveryDialog";
+import { MountWhenOpened } from "../MountWhenOpened";
+import { DiagnosticsDialog, LazyDialogMount, ProjectHistoryDialog } from "../toolbar/LazyDialogs";
 import { ProjectPluginTrustDialog } from "../ProjectPluginTrustDialog";
 import { ProjectRecoveryDialog } from "../ProjectRecoveryDialog";
 import { RegistryPluginTrustDialog } from "../RegistryPluginTrustDialog";
+import { StoryMapPanel, StoryMapPresenter } from "../toolbar/LazyDialogs";
 
 export interface DesktopShellDialogsProps {
   mapControllerRef: RefObject<MapEngine | null>;
   mapReadyGeneration: number;
-  diagnostics: ReturnType<typeof useDiagnosticsSnapshot>;
   diagnosticsOpen: boolean;
   setDiagnosticsOpen: (open: boolean) => void;
   projectHistory: ReturnType<typeof useProjectHistory>;
   projectHistoryOpen: boolean;
   setProjectHistoryOpen: (open: boolean) => void;
+  gpsTrackRecovery: GpsTrackRecoveryController;
   projectPluginTrust: ReturnType<typeof useProjectPluginTrust>;
   registryPluginLink: ReturnType<typeof usePluginDeepLink>;
   isDraggingFiles: boolean;
@@ -43,12 +44,12 @@ export interface DesktopShellDialogsProps {
 export function DesktopShellDialogs({
   mapControllerRef,
   mapReadyGeneration,
-  diagnostics,
   diagnosticsOpen,
   setDiagnosticsOpen,
   projectHistory,
   projectHistoryOpen,
   setProjectHistoryOpen,
+  gpsTrackRecovery,
   projectPluginTrust,
   registryPluginLink,
   isDraggingFiles,
@@ -57,28 +58,28 @@ export function DesktopShellDialogs({
 }: DesktopShellDialogsProps) {
   return (
     <>
-      <DiagnosticsDialog
-        diagnostics={diagnostics}
-        open={diagnosticsOpen}
-        onOpenChange={setDiagnosticsOpen}
-      />
-      <ProjectHistoryDialog
-        open={projectHistoryOpen}
-        onOpenChange={(open) => {
-          setProjectHistoryOpen(open);
-          if (!open) projectHistory.clearRestoreError();
-        }}
-        autosavePaused={projectHistory.autosavePaused}
-        snapshots={projectHistory.snapshots}
-        restoreError={projectHistory.restoreError}
-        onRestore={projectHistory.restore}
-        onRestoreLayer={projectHistory.restoreLayer}
-        getCurrentProjectContent={projectHistory.currentProjectContent}
-      />
+      <LazyDialogMount open={diagnosticsOpen}>
+        <DiagnosticsDialog open={diagnosticsOpen} onOpenChange={setDiagnosticsOpen} />
+      </LazyDialogMount>
+      <LazyDialogMount open={projectHistoryOpen}>
+        <ProjectHistoryDialog
+          open={projectHistoryOpen}
+          onOpenChange={(open) => {
+            setProjectHistoryOpen(open);
+            if (!open) projectHistory.clearRestoreError();
+          }}
+          autosavePaused={projectHistory.autosavePaused}
+          snapshots={projectHistory.snapshots}
+          restoreError={projectHistory.restoreError}
+          onRestore={projectHistory.restore}
+          onRestoreLayer={projectHistory.restoreLayer}
+          getCurrentProjectContent={projectHistory.currentProjectContent}
+        />
+      </LazyDialogMount>
       <ProjectRecoveryDialog
-        snapshot={projectHistory.recoverySnapshot}
+        recovery={projectHistory.recovery}
         restoreError={projectHistory.restoreError}
-        onRestore={projectHistory.restore}
+        onRestore={projectHistory.restoreRecovery}
         onDiscard={() => {
           projectHistory.clearRestoreError();
           projectHistory.discardRecovery();
@@ -88,9 +89,21 @@ export function DesktopShellDialogs({
           projectHistory.dismissRecovery();
         }}
       />
+      <GpsTrackRecoveryDialog
+        checkpoint={gpsTrackRecovery.checkpoint}
+        notice={gpsTrackRecovery.notice}
+        exporting={gpsTrackRecovery.exporting}
+        exported={gpsTrackRecovery.exported}
+        onResume={gpsTrackRecovery.handleResume}
+        onSaveAsLayer={gpsTrackRecovery.handleSaveAsLayer}
+        onExport={(format) => void gpsTrackRecovery.handleExport(format)}
+        onDiscard={gpsTrackRecovery.handleDiscard}
+        onDismiss={gpsTrackRecovery.handleDismiss}
+      />
       {/* Mounted in the always-rendered shell (not the toolbar) so the bookmark
           export name prompt works even when the toolbar is hidden (`?maponly`). */}
       <FileNamePromptDialog />
+      <CrsTransformWarningDialog />
       <CreationTemplateDialog />
       {/* Trust prompt for plugin URLs carried by an opened project (#1062);
           inert unless the project references an untrusted plugin URL. */}
@@ -99,11 +112,19 @@ export function DesktopShellDialogs({
           not installed yet; inert otherwise. */}
       <RegistryPluginTrustDialog link={registryPluginLink} />
       <DesktopShellProcessingDialogs mapControllerRef={mapControllerRef} />
-      <StoryMapPanel mapControllerRef={mapControllerRef} />
-      <StoryMapPresenter
-        mapControllerRef={mapControllerRef}
-        mapReadyGeneration={mapReadyGeneration}
-      />
+      <MountWhenOpened isOpen={(ui) => ui.storymapPanelOpen}>
+        <Suspense fallback={null}>
+          <StoryMapPanel mapControllerRef={mapControllerRef} />
+        </Suspense>
+      </MountWhenOpened>
+      <MountWhenOpened isOpen={(ui) => ui.storymapPresenting}>
+        <Suspense fallback={null}>
+          <StoryMapPresenter
+            mapControllerRef={mapControllerRef}
+            mapReadyGeneration={mapReadyGeneration}
+          />
+        </Suspense>
+      </MountWhenOpened>
       {isDraggingFiles ? <FileDropOverlay /> : null}
       <CredentialStorageWarning />
       {commentTool.pendingComment && (

@@ -2,15 +2,24 @@
 // headless entry leaves this out and tiles inline).
 import "./geojson-vt-worker-factory";
 
-export { MapboxCanvas, type MapboxCanvasProps } from "./MapboxCanvas";
-export { ArcgisCanvas, type ArcgisCanvasProps } from "./ArcgisCanvas";
+export { boundsCenter, focusSearchResult, searchBounds } from "./search-focus";
+// The Mapbox, ArcGIS and Cesium canvases load when a map uses them. A value
+// export of a canvas or its engine here would put that engine's code into the
+// app's first view.
+export const loadMapboxCanvas = () => import("./MapboxCanvas");
+export const loadArcgisCanvas = () => import("./ArcgisCanvas");
+export const loadCesiumCanvas = () => import("./CesiumCanvas");
+export type { MapboxCanvasProps } from "./MapboxCanvas";
+export type { ArcgisCanvasProps } from "./ArcgisCanvas";
+export type { ArcgisEngine, ArcgisEngineMessages } from "./arcgis-engine";
 export {
-  ArcgisEngine,
   ARCGIS_CAPABILITIES,
   ARCGIS_DECK_CAPABILITIES,
-  arcgisSceneMode,
-  type ArcgisEngineMessages,
-} from "./arcgis-engine";
+  CESIUM_CAPABILITIES,
+  CESIUM_PANE_CAPABILITIES,
+  MAPBOX_CAPABILITIES,
+} from "./engine-capabilities";
+export { arcgisSceneMode } from "./arcgis-scene-mode";
 export {
   arcgisRasterEffect,
   arcgisUnsupportedStyleSettings,
@@ -24,7 +33,7 @@ export {
   planArcgisBasemap,
 } from "./arcgis-basemap";
 export { ARCGIS_SDK_CDN, ARCGIS_SDK_HOST, ARCGIS_SDK_VERSION } from "./arcgis-sdk";
-export { MapboxEngine, MAPBOX_CAPABILITIES } from "./mapbox-engine";
+export type { MapboxEngine } from "./mapbox-engine";
 export { rendererCapabilities } from "./renderer-capabilities";
 export { resolveMapCrs, type ResolvedMapCrs } from "./map-crs";
 export { requestInitialMapCrsFrame } from "./active-map-crs";
@@ -32,6 +41,7 @@ export {
   WMTS_PROXY_PATH,
   WMTS_TILE_PROTOCOL,
   ensureWmtsTileProtocol,
+  fetchWmtsTileBytes,
   setWmtsTileFetcher,
   type WmtsTileFetcher,
 } from "./wmts-tile-protocol";
@@ -50,6 +60,7 @@ export {
   type MapCanvasRasterIdentifyResult,
 } from "./MapCanvas";
 export type { MapDiagnosticEvent } from "./map-diagnostic";
+export type { PopupRankLabels } from "./feature-popup";
 export {
   FEATURE_SELECTION_EVENT,
   featuresIntersectingPolygon,
@@ -81,18 +92,25 @@ export {
   type IdentifyScreenPoint,
 } from "./touch-identify";
 export { PANEL_RESIZE_END_EVENT, PANEL_RESIZE_START_EVENT } from "./map-resize";
-export { SecondaryMapCanvas, type SecondaryMapCanvasProps } from "./SecondaryMapCanvas";
-export { CesiumCanvas, type CesiumCanvasProps } from "./CesiumCanvas";
-export { getPrimaryCesiumControlHost } from "./cesium-control-host";
+export {
+  SecondaryMapCanvas,
+  type PaneLayerMirror,
+  type SecondaryMapCanvasProps,
+} from "./SecondaryMapCanvas";
+export type { CesiumCanvasProps } from "./CesiumCanvas";
+export {
+  getPrimaryCesiumControlHost,
+  resetPrimaryCesiumBuiltInControlState,
+} from "./cesium-primary-state";
 // Type-only: `cesium-widget-controls` statically imports `@cesium/widgets`, so
 // a value export here would drag the widget chrome onto the 2D boot path that
 // `CesiumCanvas`'s dynamic import exists to keep it off.
 export type { CesiumWidgetControlLabels } from "./cesium-widget-controls";
-export {
-  isCesiumSupportedLayerType,
-  type CesiumPointCloudBridge,
-  type CesiumPointCloudSnapshot,
-  type CesiumPointCloudSummary,
+export { isCesiumSupportedLayerType } from "./cesium-layer-records";
+export type {
+  CesiumPointCloudBridge,
+  CesiumPointCloudSnapshot,
+  CesiumPointCloudSummary,
 } from "./cesium-layer-sync";
 export type {
   PointCloudClassStyle,
@@ -107,14 +125,7 @@ export {
   type SupportedLayerKinds,
 } from "./layer-kind";
 export { arcgisVectorStyle } from "./vector-style";
-export {
-  CESIUM_CAPABILITIES,
-  CESIUM_PANE_CAPABILITIES,
-  CesiumEngine,
-  type CesiumEngineOptions,
-  type CesiumSceneHandle,
-  resetPrimaryCesiumBuiltInControlState,
-} from "./cesium-engine";
+export type { CesiumEngine, CesiumEngineOptions, CesiumSceneHandle } from "./cesium-engine";
 export {
   applyMapViewToCamera,
   cameraFovy,
@@ -136,6 +147,7 @@ export {
   MAPLIBRE_CAPABILITIES,
   type BuiltInMapControl,
   type CameraIdleEvent,
+  type FitBoundsOptions,
   type FlyToCamera,
   type IdentifiedFeature,
   type ManualPlacementOptions,
@@ -179,8 +191,10 @@ export {
 export {
   buildGeneratedGeometry,
   buildInvertedMask,
+  generatedGeometryForStyle,
   generatedGeometryKinds,
   lineDecorationColorValue,
+  loadGeometryBuffer,
 } from "./derived-geometry";
 export { ResetBearingControl } from "./reset-bearing-control";
 export { MapboxGlobeControl, type MapboxGlobeControlOptions } from "./mapbox-globe-control";
@@ -240,34 +254,13 @@ export {
   type PMTilesArchiveInfo,
   type PMTilesStoreLayerOptions,
 } from "./pmtiles-layer";
-export {
-  buildMapboxStyle,
-  mapboxStyleToJson,
-  type ExportableLayer,
-  type MapboxStyleExportOptions,
-  type MapboxStyleExportResult,
-} from "./mapbox-style-export";
-export { buildGeoLibreQueryStyle, geoLibreStyleSourceName } from "./query-param-style";
+export { OGC_SCALE_DENOMINATOR_AT_ZOOM_0 } from "./scale-denominator";
+export { geoLibreStyleSourceName } from "./query-style-source-name";
 export {
   applyMapboxStyleImport,
   parseMapboxStyle,
   type MapboxStyleImportResult,
 } from "./mapbox-style-import";
-export {
-  buildSld,
-  OGC_SCALE_DENOMINATOR_AT_ZOOM_0,
-  type SldExportableLayer,
-  type SldExportOptions,
-  type SldExportResult,
-} from "./sld-export";
-export { applySldImport, parseSld, type SldImportResult } from "./sld-import";
-export {
-  buildQml,
-  type QmlExportableLayer,
-  type QmlExportOptions,
-  type QmlExportResult,
-} from "./qml-export";
-export { applyQmlImport, parseQml, type QmlImportResult } from "./qml-import";
 export { loadMarkerSvgImage, markerIconSizeValue, renderMarkerCanvas } from "./markers";
 export {
   isArcGISImageServiceLayer,

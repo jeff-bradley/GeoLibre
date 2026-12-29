@@ -16,6 +16,7 @@
 import {
   effectiveVectorRules,
   heatmapRampColors,
+  interpolateRampColors,
   isHexColor,
   proportionalSizeRange,
   renderBivariateLegendSvg,
@@ -73,6 +74,10 @@ export interface AutoLegendRow {
   marker?: LegendMarker;
   /** Circle radius or line width in px for proportional-size rows. */
   size?: number;
+  /** Opacity of the row's symbol, when it differs from the entry's. */
+  opacity?: number;
+  /** Set on rows for the geometry generator's shapes, which some exports do not draw. */
+  generated?: true;
   /** Hidden by a user override; the panel dims it in edit mode. */
   hidden: boolean;
 }
@@ -140,6 +145,8 @@ export interface AutoLegendOptions {
   resolveColormapColors?: (name: string) => readonly string[] | null;
   /** Localized names for derived centroid / polygon legend rows. */
   geometryGeneratorLabels?: Partial<GeometryGeneratorLegendLabels>;
+  /** Cap applied by the active renderer (e.g. ArcGIS's 99 px marker limit). */
+  maxArrowLength?: number;
 }
 
 /** Prefix for standalone custom-section ids (not tied to a layer). */
@@ -163,6 +170,32 @@ export function formatLegendNumber(value: number, locale?: string): string {
   if (abs >= 10_000) return `${(value / 1_000).toLocaleString(locale, one)}K`;
   if (Number.isInteger(value)) return value.toLocaleString(locale);
   return value.toLocaleString(locale, { maximumFractionDigits: 2 });
+}
+
+/**
+ * Labels for the two ends of a range, with more digits where both would read the
+ * same: precipitation from 0 to 0.002 as "0" and "0.002", not "0" and "0". As
+ * the MCP app's legend does it.
+ */
+function formatDistinctLegendPair(
+  [low, high]: readonly [number, number],
+  locale?: string,
+): [string, string] {
+  const zero = (0).toLocaleString(locale);
+  const negZero = (-0).toLocaleString(locale);
+  const sameLabel = (a: string, b: string) =>
+    (a === negZero ? zero : a) === (b === negZero ? zero : b);
+  const compact: [string, string] = [
+    formatLegendNumber(low, locale),
+    formatLegendNumber(high, locale),
+  ];
+  if (low === high || !sameLabel(compact[0], compact[1])) return compact;
+  for (const maximumFractionDigits of [0, 2, 4, 6]) {
+    const lowFull = low.toLocaleString(locale, { maximumFractionDigits });
+    const highFull = high.toLocaleString(locale, { maximumFractionDigits });
+    if (!sameLabel(lowFull, highFull)) return [lowFull, highFull];
+  }
+  return [String(low), String(high)];
 }
 
 /**
@@ -193,6 +226,8 @@ interface RawRow {
   shape: LayerSwatchShape;
   marker?: LegendMarker;
   size?: number;
+  opacity?: number;
+  generated?: true;
   caption?: string;
 }
 
@@ -610,6 +645,39 @@ function readRasterRenderState(layer: GeoLibreLayer): {
   };
 }
 
+/** The colors and range a Zarr layer is drawn with, which it keeps on its source. */
+function readZarrColors({ colormap, clim }: GeoLibreLayer["source"]): {
+  anchors: readonly string[];
+  range: [number, number] | null;
+} {
+  const colors = Array.isArray(colormap)
+    ? colormap.filter((color) => typeof color === "string" && color.trim().length > 0)
+    : typeof colormap === "string" && colormap.trim()
+      ? interpolateRampColors(colormap.trim(), GRADIENT_SAMPLES)
+      : [];
+  const known =
+    Array.isArray(clim) && clim.length === 2 && clim.every(Number.isFinite) && clim[1] > clim[0];
+  return {
+    anchors: colors.length > 0 ? colors : GRAYSCALE,
+    range: known ? [clim[0], clim[1]] : null,
+  };
+}
+
+/** A gradient bar of a ramp, labelled with the range it spans when that is known. */
+function rampGradient(
+  anchors: readonly string[],
+  range: readonly [number, number] | null,
+  locale: string | undefined,
+  preserveShort = false,
+): AutoLegendGradient {
+  const [minLabel, maxLabel] = range ? formatDistinctLegendPair(range, locale) : [null, null];
+  const colors =
+    preserveShort && anchors.length >= 2 && anchors.length < GRADIENT_SAMPLES
+      ? [...anchors]
+      : sampleColors(anchors, GRADIENT_SAMPLES);
+  return { colors, minLabel, maxLabel };
+}
+
 /** Raster entry parts: RAT / classified class rows, or a continuous gradient. */
 function rasterParts(
   layer: GeoLibreLayer,
@@ -626,6 +694,10 @@ function rasterParts(
     !symbology
   ) {
     return { rows: [], gradient: null };
+  }
+  if (layer.type === "zarr") {
+    const { anchors, range } = readZarrColors(layer.source);
+    return { rows: [], gradient: rampGradient(anchors, range, locale, true) };
   }
   const state = readRasterRenderState(layer);
 
@@ -670,14 +742,7 @@ function rasterParts(
   if ((state.mode === "single" && state.colormap !== "palette") || state.mode === "index") {
     const anchors = rasterRampColors(symbology, state.colormap, state.reversed, resolve);
     const rescale = state.rescale ?? (state.mode === "index" ? [-1, 1] : null);
-    return {
-      rows: [],
-      gradient: {
-        colors: sampleColors(anchors, GRADIENT_SAMPLES),
-        minLabel: rescale ? formatLegendNumber(rescale[0], locale) : null,
-        maxLabel: rescale ? formatLegendNumber(rescale[1], locale) : null,
-      },
-    };
+    return { rows: [], gradient: rampGradient(anchors, rescale, locale) };
   }
 
   return { rows: [], gradient: null };
@@ -689,6 +754,7 @@ function vectorParts(
   shape: LayerSwatchShape,
   locale: string | undefined,
   geometryGeneratorLabels: Partial<GeometryGeneratorLegendLabels> | undefined,
+  maxArrowLength?: number,
 ): {
   rows: RawRow[];
   supplementalRows?: RawRow[];
@@ -708,12 +774,19 @@ function vectorParts(
   const generated = geometryGeneratorLegendParts(layer, {
     labels: geometryGeneratorLabels,
     formatValue: (value) => formatLegendNumber(value, locale),
+    locale,
+    maxArrowLength,
   });
+  // The fill's opacity does not apply to arrows on the map either.
+  const arrows = styleValue(style, "geometryGenerator") === "arrow";
   const generatorRows: RawRow[] = generated
     ? generated.swatches.map((swatch, index) => ({
         label: generated.fieldLabel ? (swatch.label ?? "") : generated.label,
         color: swatch.color,
         shape: generated.shape,
+        generated: true,
+        ...(swatch.marker ? { marker: swatch.marker } : {}),
+        ...(arrows ? { opacity: entryOpacity(layer, false) } : {}),
         ...(swatch.size !== undefined ? { size: swatch.size } : {}),
         ...(index === 0 && generated.fieldLabel
           ? { caption: `${generated.label} · ${generated.fieldLabel}` }
@@ -872,10 +945,10 @@ function customRows(entry: LegendCustomEntry): RawRow[] {
   }));
 }
 
-/** Compound swatch opacity for a layer (layer opacity × fill opacity). */
-function entryOpacity(layer: GeoLibreLayer): number {
+/** Compound swatch opacity for a layer (layer opacity × fill opacity, for symbols with a fill). */
+function entryOpacity(layer: GeoLibreLayer, hasFill = isVectorStyledLayer(layer)): number {
   const layerOpacity = typeof layer.opacity === "number" ? layer.opacity : 1;
-  const fillOpacity = isVectorStyledLayer(layer) ? styleValue(layer.style, "fillOpacity") : 1;
+  const fillOpacity = hasFill ? styleValue(layer.style, "fillOpacity") : 1;
   const compound = layerOpacity * (typeof fillOpacity === "number" ? fillOpacity : 1);
   return Math.min(1, Math.max(0.15, compound));
 }
@@ -967,7 +1040,13 @@ export function buildAutoLegend(
         !rawBiv || typeof rawBiv.expression !== "string" || rawBiv.expression === currentExpr;
       const isHeatmap =
         shape === "circle" && styleValue(layer.style, "pointRenderer") === "heatmap";
-      const parts = vectorParts(layer, shape, locale, options.geometryGeneratorLabels);
+      const parts = vectorParts(
+        layer,
+        shape,
+        locale,
+        options.geometryGeneratorLabels,
+        options.maxArrowLength,
+      );
       if (
         !isHeatmap &&
         styleValue(layer.style, "vectorStyleMode") === "expression" &&
@@ -1081,6 +1160,8 @@ function finishEntry(
         shape: row.shape,
         ...(row.marker ? { marker: row.marker } : {}),
         ...(row.size !== undefined ? { size: row.size } : {}),
+        ...(row.opacity !== undefined ? { opacity: row.opacity } : {}),
+        ...(row.generated ? { generated: true } : {}),
         hidden: Boolean(override?.hidden),
       };
     }),

@@ -2,7 +2,7 @@ import { Button, Input, Label, Select } from "@geolibre/ui";
 import { Check, Cloud, ExternalLink, Loader2, LogIn, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { credentialStorageLocation } from "../../lib/credential-store";
+import { useCredentialStorageLocation } from "../../lib/credential-store";
 import { isTauri } from "../../lib/is-tauri";
 import { openExternalLink } from "../../lib/open-external";
 import {
@@ -14,6 +14,7 @@ import {
   normalizeS3DefaultLocation,
   normalizeS3EndpointOrigin,
   parseBucketPatterns,
+  s3PublicUrlBaseProblem,
   S3_CREDENTIAL_SOURCES,
   type S3Connection,
   type S3CredentialSource,
@@ -56,7 +57,9 @@ export function CloudStorageSection({
 }: CloudStorageSectionProps) {
   const { t } = useTranslation();
   const desktop = isTauri();
-  const keychain = credentialStorageLocation() === "keychain";
+  const credentialLocation = useCredentialStorageLocation();
+  const keychain = credentialLocation === "keychain";
+  const sessionOnly = credentialLocation === "session";
   const [expandedId, setExpandedId] = useState<string | null>(connections[0]?.id ?? null);
   const [profiles, setProfiles] = useState<AwsProfileSummary[]>([]);
   const [profilesError, setProfilesError] = useState<string | null>(null);
@@ -188,6 +191,14 @@ export function CloudStorageSection({
         const expanded = expandedId === connection.id;
         const test = tests[connection.id] ?? { status: "idle" };
         const profile = profiles.find((item) => item.name === (connection.profile || "default"));
+        const publicUrlProblem =
+          s3PublicUrlBaseProblem(connection) ??
+          // Browsers block http reads from an https page (mixed content).
+          (!desktop &&
+          window.location.protocol === "https:" &&
+          /^http:/i.test(connection.publicUrlBase)
+            ? "insecure"
+            : null);
         const unavailable = !desktop && needsDesktopResolution(connection);
         const fieldId = (name: string) => `s3-${connection.id}-${name}`;
         return (
@@ -343,7 +354,9 @@ export function CloudStorageSection({
                       <p className="text-xs text-muted-foreground">
                         {keychain
                           ? t("settings.cloudStorage.storageNoteKeychain")
-                          : t("settings.cloudStorage.storageNote")}
+                          : sessionOnly
+                            ? t("settings.cloudStorage.storageNoteSession")
+                            : t("settings.cloudStorage.storageNote")}
                       </p>
                     </div>
                   </div>
@@ -442,6 +455,35 @@ export function CloudStorageSection({
                   />
                   {t("settings.cloudStorage.pathStyle")}
                 </label>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor={fieldId("public-url")}>
+                    {t("settings.cloudStorage.publicUrlBase")}
+                  </Label>
+                  <Input
+                    id={fieldId("public-url")}
+                    value={connection.publicUrlBase}
+                    spellCheck={false}
+                    placeholder="https://pub-xxxxxxxx.r2.dev"
+                    aria-invalid={publicUrlProblem !== null}
+                    aria-describedby={fieldId("public-url-help")}
+                    onChange={(event) =>
+                      update(connection.id, { publicUrlBase: event.target.value.trim() })
+                    }
+                  />
+                  <p
+                    id={fieldId("public-url-help")}
+                    className={`text-xs ${publicUrlProblem ? "text-destructive" : "text-muted-foreground"}`}
+                  >
+                    {publicUrlProblem === "invalid"
+                      ? t("settings.cloudStorage.publicUrlBaseInvalid")
+                      : publicUrlProblem === "ambiguous"
+                        ? t("settings.cloudStorage.publicUrlBaseAmbiguous")
+                        : publicUrlProblem === "insecure"
+                          ? t("settings.cloudStorage.publicUrlBaseInsecure")
+                          : t("settings.cloudStorage.publicUrlBaseHelp")}
+                  </p>
+                </div>
 
                 {desktop &&
                 isAmbientS3Source(connection.source) &&

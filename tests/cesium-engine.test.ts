@@ -9,17 +9,20 @@ import {
 import { beforeEach, describe, it } from "node:test";
 import { MAP_CRS_CHANGE_EVENT, MAP_DISPLAY_CRS_EVENT } from "../packages/core/src/map-crs";
 import { useAppStore } from "../packages/core/src/store";
-import { DEFAULT_LAYER_STYLE, type MapViewState } from "../packages/core/src/types";
+import {
+  DEFAULT_LAYER_STYLE,
+  type MapPreferences,
+  type MapViewState,
+} from "../packages/core/src/types";
+import { fitBoundsZoom, isSameReadoutView } from "../packages/map/src/cesium-camera";
 import {
   CesiumEngine,
   CESIUM_CAPABILITIES,
   cesiumLongitudes,
   resetPrimaryCesiumBuiltInControlState,
 } from "../packages/map/src/cesium-engine";
-import {
-  setPrimaryCesiumControlHost,
-  type CesiumControlHost,
-} from "../packages/map/src/cesium-control-host";
+import type { CesiumControlHost } from "../packages/map/src/cesium-control-host";
+import { setPrimaryCesiumControlHost } from "../packages/map/src/cesium-primary-state";
 
 // The globe's camera state machine, which moved out of CesiumCanvas's mount
 // effect and into CesiumEngine (issue #2260). It had no coverage while it lived
@@ -212,6 +215,8 @@ function makeViewer(groundHeight = 0) {
       get pitch() {
         return state.pitch;
       },
+      direction: { x: 0, y: 1, z: 0 },
+      up: { x: 0, y: 0, z: 1 },
       frustum: { fovy: Math.PI / 3 },
       moveEnd,
       moveStart,
@@ -431,6 +436,32 @@ describe("CesiumEngine camera publishing", () => {
     } as never);
   });
 
+  it("cancels a running native flight when it places the camera", () => {
+    const fakes = makeViewer();
+    let cancelled = 0;
+    fakes.viewer.camera.cancelFlight = () => {
+      cancelled++;
+    };
+    const engine = new CesiumEngine(makeCesium(), fakes.viewer);
+    engine.applyView(VIEW);
+    // Otherwise a zoom flight still in the air carries the old tilt back.
+    assert.equal(cancelled, 1);
+    engine.destroy();
+  });
+
+  it("still reports a story chapter's arrival when a placement cuts its flight short", () => {
+    const fakes = makeViewer();
+    const engine = new CesiumEngine(makeCesium(), fakes.viewer);
+    let arrived = 0;
+    engine.applyStoryChapterCamera({ center: [30, 10], zoom: 8 }, "flyTo", false, () => arrived++);
+    // Cesium's cancelFlight drops the flight's complete callback.
+    engine.applyView(VIEW);
+    assert.equal(arrived, 1);
+    (fakes.flights.at(-1) as { complete: () => void }).complete();
+    assert.equal(arrived, 1);
+    engine.destroy();
+  });
+
   it("suppresses the echo of its own applyView", () => {
     const fakes = makeViewer();
     const engine = new CesiumEngine(makeCesium(), fakes.viewer);
@@ -608,6 +639,8 @@ describe("CesiumEngine pane publishing", () => {
 });
 
 describe("CesiumEngine terrain correction", () => {
+  const FOLLOW = { keepOnTerrain: true };
+
   beforeEach(() => {
     useAppStore.setState({
       mapView: { center: [0, 0], zoom: 4, bearing: 0, pitch: 0 },
@@ -685,6 +718,92 @@ describe("CesiumEngine terrain correction", () => {
     }
   });
 
+  it("corrects a follow camera once terrain under it settles, but not the store's view", () => {
+    // A follow camera that stands still is placed once, often before its terrain
+    // has loaded, and nothing else moves it up afterwards.
+    const fakes = makeViewer(0);
+    const engine = new CesiumEngine(makeCesium(), fakes.viewer);
+    engine.applyView(VIEW);
+    const stored = engine.getLastAppliedView();
+    const scene = engine.getCesiumScene()!;
+    scene.setCameraView!({ center: [10, 20], zoom: 6, bearing: 90, pitch: 0 }, FOLLOW);
+    const placements = fakes.placements;
+    fakes.tileLoadProgressEvent.emit(0);
+    assert.equal(fakes.placements, placements, "the ground is where it was");
+    fakes.setGroundHeight(1200);
+    fakes.tileLoadProgressEvent.emit(0);
+    assert.equal(fakes.placements, placements + 1, "the camera is placed again");
+    assert.ok(Math.abs(fakes.viewer.camera.heading - Math.PI / 2) < 1e-9, "at the followed view");
+    assert.deepEqual(engine.getLastAppliedView(), stored);
+    fakes.tileLoadProgressEvent.emit(0);
+    assert.equal(fakes.placements, placements + 1, "once is enough");
+    // The user takes the camera.
+    fakes.fireCanvas("wheel");
+    fakes.setGroundHeight(1500);
+    fakes.tileLoadProgressEvent.emit(0);
+    assert.equal(fakes.placements, placements + 1);
+    // The host takes it back: its own view is corrected again, not the followed one.
+    scene.setCameraView!({ center: [10, 20], zoom: 6, bearing: 90, pitch: 0 }, FOLLOW);
+    engine.applyView(VIEW);
+    fakes.setGroundHeight(1800);
+    fakes.tileLoadProgressEvent.emit(0);
+    assert.equal(fakes.viewer.camera.heading, 0);
+    engine.destroy();
+  });
+
+  it("lets go of a follow camera that was moved past the engine, but not one Cesium has lifted", () => {
+    // Cesium's home button and a plugin's `camera.setView` reach the camera directly.
+    const fakes = makeViewer(0);
+    const engine = new CesiumEngine(makeCesium(), fakes.viewer);
+    engine.applyView(VIEW);
+    const scene = engine.getCesiumScene()!;
+    const at = { longitude: 0.1, latitude: 0.2, height: 1000 };
+    Object.defineProperty(fakes.viewer.camera, "positionCartographic", { get: () => at });
+    scene.setCameraView!({ center: [10, 20], zoom: 6, bearing: 90, pitch: 0 }, FOLLOW);
+    let placements = fakes.placements;
+    at.height = 4000;
+    // The lift itself tilts the local frame that heading and pitch are read in.
+    Object.defineProperty(fakes.viewer.camera, "pitch", { get: () => 1e-5 - Math.PI / 2 });
+    fakes.setGroundHeight(1200);
+    fakes.tileLoadProgressEvent.emit(0);
+    assert.equal(fakes.placements, placements + 1, "a lifted camera is still the plugin's");
+    placements = fakes.placements;
+    at.longitude = -1.4;
+    fakes.setGroundHeight(1500);
+    fakes.tileLoadProgressEvent.emit(0);
+    at.longitude = 0.1;
+    fakes.setGroundHeight(1800);
+    fakes.tileLoadProgressEvent.emit(0);
+    assert.equal(fakes.placements, placements, "a moved one is not, also after it comes back");
+    engine.destroy();
+  });
+
+  it("leaves the camera alone once the plugin has let go of it", () => {
+    const fakes = makeViewer(0);
+    const engine = new CesiumEngine(makeCesium(), fakes.viewer);
+    engine.applyView(VIEW);
+    const scene = engine.getCesiumScene()!;
+    scene.setCameraView!({ center: [10, 20], zoom: 6, bearing: 90, pitch: 0 }, FOLLOW);
+    scene.releaseCameraView!();
+    const placements = fakes.placements;
+    fakes.setGroundHeight(1200);
+    fakes.tileLoadProgressEvent.emit(0);
+    assert.equal(fakes.placements, placements);
+    engine.destroy();
+  });
+
+  it("leaves a camera alone that a plugin placed without asking for the terrain", () => {
+    const fakes = makeViewer(0);
+    const engine = new CesiumEngine(makeCesium(), fakes.viewer);
+    engine.applyView(VIEW);
+    engine.getCesiumScene()!.setCameraView!({ center: [10, 20], zoom: 6, bearing: 0, pitch: 0 });
+    const placements = fakes.placements;
+    fakes.setGroundHeight(1200);
+    fakes.tileLoadProgressEvent.emit(0);
+    assert.equal(fakes.placements, placements);
+    engine.destroy();
+  });
+
   it("corrects a landed flight once terrain under it settles", () => {
     // A flight converts its zoom against the ground loaded when it started, so
     // it can land too close; the landed view is corrected like a placement.
@@ -743,6 +862,71 @@ describe("CesiumEngine terrain correction", () => {
     fakes.setGroundHeight(1200);
     fakes.tileLoadProgressEvent.emit(0);
     assert.equal(fakes.placements, placements + 1, "the placement is still corrected");
+    engine.destroy();
+  });
+
+  it("frames tiny non-zero footprints from bounds and viewport, including zooming out and high latitudes", () => {
+    for (const startZoom of [10, 24]) {
+      const fakes = makeViewer(0);
+      const engine = new CesiumEngine(makeCesium(), fakes.viewer);
+      engine.applyView({ ...VIEW, zoom: startZoom });
+      engine.fitBounds([-122.08409, 37.42206, -122.08406, 37.42209]);
+      assert.equal(fakes.flights.length, 1);
+      const flight = fakes.flights[0] as {
+        destination?: unknown;
+        sphere?: { center: { x: number; y: number } };
+      };
+      assert.equal(
+        flight.destination,
+        undefined,
+        "uses bounding-sphere flight rather than Rectangle",
+      );
+      assert.ok(flight.sphere);
+      assert.ok(Math.abs(flight.sphere.center.x - -122.084075) < 1e-6);
+      assert.ok(Math.abs(flight.sphere.center.y - 37.422075) < 1e-6);
+      fakes.moveEnd.emit();
+      assert.ok(
+        Math.abs(engine.readView().zoom - 20) < 0.01,
+        `expected zoom 20 from startZoom=${startZoom}, got ${engine.readView().zoom}`,
+      );
+      engine.destroy();
+    }
+
+    // High-latitude 10-digit Plus Code cell (~13.9 m tall at 85°N) must zoom out
+    // below 19 so the full vertical span fits in a 600 px viewport, and account
+    // for camera bearing when rotated on a narrow canvas.
+    const fakes = makeViewer(0);
+    const engine = new CesiumEngine(makeCesium(), fakes.viewer);
+    engine.applyView({ ...VIEW, zoom: 24 });
+    engine.fitBounds([0, 85, 0.000125, 85.000125]);
+    fakes.moveEnd.emit();
+    const highLatZoom = engine.readView().zoom;
+    assert.ok(
+      highLatZoom > 16 && highLatZoom < 18.2,
+      `expected fitting zoom ~17.75, got ${highLatZoom}`,
+    );
+
+    // Rotated 90° on a 300x800 canvas: the N-S span maps to the 300 px width.
+    Object.assign(fakes.viewer.scene.canvas, { clientWidth: 300, clientHeight: 800 });
+    engine.applyView({ ...VIEW, zoom: 24, bearing: 90 });
+    engine.fitBounds([0, 85, 0.000125, 85.000125]);
+    fakes.moveEnd.emit();
+    const rotatedZoom = engine.readView().zoom;
+    assert.ok(
+      rotatedZoom > 15.5 && rotatedZoom < 17.0,
+      `expected rotated fitting zoom ~16.75, got ${rotatedZoom}`,
+    );
+
+    // options.maxZoom above 20 remains capped at 20 on tiny footprints.
+    Object.assign(fakes.viewer.scene.canvas, { clientWidth: 800, clientHeight: 600 });
+    engine.applyView({ ...VIEW, zoom: 10, bearing: 0 });
+    engine.fitBounds([-122.08409, 37.42206, -122.08406, 37.42209], { maxZoom: 22 });
+    fakes.moveEnd.emit();
+    assert.ok(Math.abs(engine.readView().zoom - 20) < 0.01);
+
+    // Unsized canvas (width/height <= 1) falls back to maxZoom instead of zooming far out.
+    assert.equal(fitBoundsZoom([0, 85, 0.000125, 85.000125], 1, 1, undefined, 20), 20);
+    assert.equal(fitBoundsZoom([0, 85, 0.000125, 85.000125], 0, 0, undefined, 18), 18);
     engine.destroy();
   });
 
@@ -1979,6 +2163,161 @@ it("reports the projected scene modes and the 3D globe", () => {
   engine.destroy();
 });
 
+it("routes flyTo orientation edits in Columbus view cleanly, clamps zoom, and publishes to mapView", () => {
+  const C = makeCesium();
+  const f = makeViewer();
+  const engine = new CesiumEngine(C, f.viewer);
+  const originalSetMapView = useAppStore.getState().setMapView;
+  const published: MapViewState[] = [];
+  // Seed the camera first so store publication is active.
+  useAppStore.setState((s) => ({
+    mapView: { center: [0, 0], zoom: 4, bearing: 0, pitch: 0 },
+    setMapView: ((view: MapViewState) => {
+      published.push(view);
+      useAppStore.setState({ mapView: view });
+    }) as never,
+    ui: { ...s.ui, storymapPresenting: false },
+  }));
+  try {
+    void engine.applyView({ center: [0, 0], zoom: 4, bearing: 0, pitch: 0 });
+    engine.applyMapPreferences({
+      minZoom: 2,
+      maxZoom: 12,
+      maxPitch: 60,
+      bounds: [-180, -90, 180, 90],
+      restrictBounds: false,
+      renderWorldCopies: true,
+      projection: "mercator",
+      terrainEnabled: false,
+      scaleUnit: "metric",
+    } as unknown as MapPreferences);
+    f.setSceneMode(C.SceneMode.COLUMBUS_VIEW);
+    class FakeWebMercatorProjection {}
+    (C as unknown as { WebMercatorProjection: unknown }).WebMercatorProjection =
+      FakeWebMercatorProjection;
+    (f.viewer.scene as unknown as { mapProjection: unknown }).mapProjection =
+      new FakeWebMercatorProjection();
+
+    // Orientation-only edit places immediately and publishes actual settled view to mapView.
+    const flightsBefore = f.flights.length;
+    const placementsBefore = f.placements;
+    engine.flyTo({ bearing: 45, pitch: 35 });
+
+    assert.equal(f.flights.length, flightsBefore);
+    assert.equal(f.placements, placementsBefore + 1);
+    assert.ok(Math.abs(f.viewer.camera.heading - C.Math.toRadians(45)) < 1e-6);
+    assert.ok(Math.abs(f.viewer.camera.pitch - C.Math.toRadians(35 - 90)) < 1e-6);
+    assert.ok(published.length >= 1);
+    assert.ok(Math.abs(useAppStore.getState().mapView.bearing - 45) < 0.5);
+    assert.ok(Math.abs(useAppStore.getState().mapView.pitch - 35) < 0.5);
+
+    // Combined position + orientation edit animates position with clamped zoom, then applies orientation on arrival.
+    const flightsBeforeCombined = f.flights.length;
+    const placementsBeforeCombined = f.placements;
+    engine.flyTo({ center: [10, 20], zoom: 16, bearing: -30, pitch: 25, duration: 500 });
+    assert.equal(f.flights.length, flightsBeforeCombined + 1);
+    assert.equal(f.placements, placementsBeforeCombined);
+    // Complete the flight -> triggers arrival orientation placement with zoom clamped to maxZoom (12).
+    (f.flights[f.flights.length - 1] as { complete?: () => void }).complete?.();
+    assert.equal(f.placements, placementsBeforeCombined + 1);
+    assert.ok(Math.abs(f.viewer.camera.heading - C.Math.toRadians(-30)) < 1e-6);
+    const settledCombined = useAppStore.getState().mapView;
+    assert.ok(Math.abs(settledCombined.center[0] - 10) < 0.05, String(settledCombined.center[0]));
+    assert.ok(Math.abs(settledCombined.center[1] - 20) < 0.05, String(settledCombined.center[1]));
+    assert.ok(Math.abs(settledCombined.zoom - 12) < 0.25, String(settledCombined.zoom));
+    assert.ok(Math.abs(settledCombined.bearing - -30) < 0.5, String(settledCombined.bearing));
+    assert.ok(Math.abs(settledCombined.pitch - 25) < 0.5, String(settledCombined.pitch));
+
+    // Interrupting a combined Columbus flight with a newer applyView or flyTo
+    // must NOT replay the interrupted flight's old destination placement.
+    engine.flyTo({ center: [-50, -20], zoom: 6, bearing: 120, pitch: 40, duration: 500 });
+    const interruptedFlight = f.flights[f.flights.length - 1] as { complete?: () => void };
+    void engine.applyView({ center: [5, 10], zoom: 8, bearing: 15, pitch: 10 });
+    // Even if a stale complete callback fires, placementGen rejects it.
+    interruptedFlight.complete?.();
+    assert.ok(Math.abs(f.viewer.camera.heading - C.Math.toRadians(15)) < 1e-6);
+    assert.ok(Math.abs(f.viewer.camera.pitch - C.Math.toRadians(10 - 90)) < 1e-6);
+
+    // Small explicit bearing edit (0 -> 0.06 deg, and 0.0499 -> 0.05 deg) that
+    // changes the status bar readout still publishes to mapView even though
+    // isSameView treats deltas under 0.1 deg as equal.
+    void engine.applyView({ center: [0, 0], zoom: 4, bearing: 0, pitch: 0 });
+    useAppStore.setState({ mapView: { center: [0, 0], zoom: 4, bearing: 0, pitch: 0 } });
+    engine.flyTo({ bearing: 0.06 });
+    assert.ok(
+      Math.abs(useAppStore.getState().mapView.bearing - 0.06) < 0.01,
+      String(useAppStore.getState().mapView.bearing),
+    );
+    void engine.applyView({ center: [0, 0], zoom: 4, bearing: 0.0499, pitch: 0 });
+    useAppStore.setState({ mapView: { center: [0, 0], zoom: 4, bearing: 0.0499, pitch: 0 } });
+    engine.flyTo({ bearing: 0.05 });
+    assert.ok(
+      Math.abs(useAppStore.getState().mapView.bearing - 0.05) < 1e-4,
+      String(useAppStore.getState().mapView.bearing),
+    );
+    // Synced sibling panes using isSameReadoutView adopt small bearing edits
+    // while still treating identical poses as echoes.
+    assert.equal(
+      isSameReadoutView(
+        { center: [0, 0], zoom: 4, bearing: 0.06, pitch: 0 },
+        { center: [0, 0], zoom: 4, bearing: 0, pitch: 0 },
+      ),
+      false,
+    );
+    assert.equal(
+      isSameReadoutView(
+        { center: [180, 0], zoom: 4, bearing: 0.05, pitch: 0 },
+        { center: [-180, 0], zoom: 4, bearing: 0.05, pitch: 0 },
+      ),
+      true,
+    );
+
+    // A pending postRender callback from a programmatic placement must NOT
+    // publish a later camera pose after setCameraView supersedes ownership.
+    const postRenderListeners: Array<() => void> = [];
+    const origAddPostRender = f.viewer.scene.postRender.addEventListener;
+    (
+      f.viewer.scene.postRender as { addEventListener: (fn: () => void) => () => void }
+    ).addEventListener = (fn: () => void) => {
+      postRenderListeners.push(fn);
+      return () => {};
+    };
+    try {
+      engine.flyTo({ bearing: 20 });
+      const beforeSupersede = useAppStore.getState().mapView;
+      engine.getCesiumScene()?.setCameraView?.({
+        center: [30, 40],
+        zoom: 7,
+        bearing: 75,
+        pitch: 15,
+      });
+      for (const listener of postRenderListeners.splice(0)) listener();
+      assert.deepEqual(useAppStore.getState().mapView, beforeSupersede);
+    } finally {
+      (
+        f.viewer.scene.postRender as { addEventListener: typeof origAddPostRender }
+      ).addEventListener = origAddPostRender;
+    }
+
+    // Scene capability helpers: Columbus view supports orientation without
+    // latitude-scaled altitude; 2D disables orientation; morphing reports busy.
+    assert.equal(engine.usesLatitudeScaledAltitude(), false);
+    assert.equal(engine.supportsOrientation(), true);
+    assert.equal(engine.isMorphing(), false);
+    f.setSceneMode(C.SceneMode.SCENE2D);
+    assert.equal(engine.supportsOrientation(), false);
+    f.setSceneMode(C.SceneMode.MORPHING);
+    assert.equal(engine.isMorphing(), true);
+    f.setSceneMode(C.SceneMode.SCENE3D);
+    assert.equal(engine.usesLatitudeScaledAltitude(), true);
+    assert.equal(engine.supportsOrientation(), true);
+    assert.equal(engine.isMorphing(), false);
+  } finally {
+    useAppStore.setState({ setMapView: originalSetMapView });
+    engine.destroy();
+  }
+});
+
 it("dispatches MAP_DISPLAY_CRS_EVENT (not MAP_CRS_CHANGE_EVENT) when a native scene-mode morph completes", () => {
   const C = makeCesium();
   const f = makeViewer();
@@ -2142,5 +2481,103 @@ describe("CesiumEngine search result lifecycle", () => {
     assert.doesNotThrow(clear);
     assert.doesNotThrow(clear);
     assert.doesNotThrow(() => engine.destroy());
+  });
+
+  it("drapes polygon highlights on terrain and re-samples point height after terrain tiles load", async () => {
+    const C = await import("@cesium/engine");
+    const f = makeViewer();
+    const viewer = f.viewer as import("@cesium/engine").CesiumWidget;
+    const primitives = new C.PrimitiveCollection();
+    const tileListeners = new Set<(queued: number) => void>();
+    let terrainHeight: number | undefined = undefined;
+    let renderRequests = 0;
+
+    Object.assign(viewer, { isDestroyed: () => false });
+    Object.assign(viewer.scene, {
+      primitives,
+      globe: {
+        getHeight: () => terrainHeight,
+        tileLoadProgressEvent: {
+          addEventListener: (fn: (queued: number) => void) => tileListeners.add(fn),
+          removeEventListener: (fn: (queued: number) => void) => tileListeners.delete(fn),
+        },
+      },
+      requestRender: () => {
+        renderRequests += 1;
+      },
+    });
+
+    class FakeGroundPrimitive {
+      destroyed = false;
+      constructor(public readonly opts: unknown) {}
+      isDestroyed() {
+        return this.destroyed;
+      }
+      destroy() {
+        this.destroyed = true;
+      }
+    }
+    class FakeGroundPolylinePrimitive extends FakeGroundPrimitive {}
+    class FakeGroundPolylineGeometry {
+      constructor(public readonly opts: unknown) {}
+    }
+
+    const engine = new CesiumEngine(
+      {
+        ...makeCesium(),
+        Cartesian3: C.Cartesian3,
+        Cartographic: C.Cartographic,
+        Color: C.Color,
+        PointPrimitiveCollection: C.PointPrimitiveCollection,
+        Primitive: C.Primitive,
+        GroundPrimitive: FakeGroundPrimitive as unknown as typeof C.GroundPrimitive,
+        GroundPolylinePrimitive:
+          FakeGroundPolylinePrimitive as unknown as typeof C.GroundPolylinePrimitive,
+        GroundPolylineGeometry:
+          FakeGroundPolylineGeometry as unknown as typeof C.GroundPolylineGeometry,
+        GeometryInstance: C.GeometryInstance,
+        PolygonGeometry: C.PolygonGeometry,
+        PolygonHierarchy: C.PolygonHierarchy,
+        PolylineGeometry: C.PolylineGeometry,
+        ColorGeometryInstanceAttribute: C.ColorGeometryInstanceAttribute,
+        PerInstanceColorAppearance: C.PerInstanceColorAppearance,
+        PolylineColorAppearance: C.PolylineColorAppearance,
+      },
+      viewer,
+    );
+    (engine as unknown as { terrainEnabled: boolean }).terrainEnabled = true;
+
+    const listenersBefore = tileListeners.size;
+    const clearPoint = engine.showSearchResult({ type: "Point", coordinates: [-115.14, 36.17] });
+    const points = primitives.get(0) as import("@cesium/engine").PointPrimitiveCollection;
+    assert.ok(points.get(0).position.equals(C.Cartesian3.fromDegrees(-115.14, 36.17, 0)));
+    assert.equal(tileListeners.size, listenersBefore + 1);
+
+    // Simulate terrain tiles finishing load at 620 m elevation.
+    terrainHeight = 620;
+    const rendersBefore = renderRequests;
+    for (const fn of [...tileListeners]) fn(0);
+    assert.ok(points.get(0).position.equals(C.Cartesian3.fromDegrees(-115.14, 36.17, 620)));
+    assert.ok(renderRequests > rendersBefore);
+
+    clearPoint();
+    assert.equal(tileListeners.size, listenersBefore);
+
+    const clearPoly = engine.showSearchResult({
+      type: "Polygon",
+      coordinates: [
+        [
+          [-115.2, 36.1],
+          [-115.1, 36.1],
+          [-115.1, 36.2],
+          [-115.2, 36.2],
+          [-115.2, 36.1],
+        ],
+      ],
+    });
+    assert.ok(primitives.get(0) instanceof FakeGroundPrimitive);
+    assert.ok(primitives.get(1) instanceof FakeGroundPolylinePrimitive);
+    clearPoly();
+    primitives.destroy();
   });
 });

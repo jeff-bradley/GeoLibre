@@ -13,6 +13,7 @@ import {
   LayoutPanelTop,
   Locate,
   MapPinned,
+  Mountain,
   Palette,
   SlidersHorizontal,
 } from "lucide-react";
@@ -20,6 +21,7 @@ import {
 export type SettingsSection =
   | "language"
   | "map"
+  | "terrainAnalysis"
   | "geoEditor"
   | "layout"
   | "appearance"
@@ -38,6 +40,11 @@ export type SettingsFocusTarget =
   | "mapboxToken"
   | "arcgisKey"
   | "accentColor";
+
+export interface OpenSettingsRequest {
+  section: SettingsSection;
+  focus?: SettingsFocusTarget;
+}
 
 /** Window event letting any panel open Settings at a given section (no prop-drilling). */
 export const OPEN_SETTINGS_EVENT = "geolibre:open-settings";
@@ -65,6 +72,7 @@ export const SECTION_ITEMS: Array<{
 }> = [
   { id: "language", labelKey: "settings.section.language", icon: Languages },
   { id: "map", labelKey: "settings.section.map", icon: MapPinned },
+  { id: "terrainAnalysis", labelKey: "settings.section.terrainAnalysis", icon: Mountain },
   { id: "geoEditor", labelKey: "settings.section.geoEditor", icon: SlidersHorizontal },
   { id: "layout", labelKey: "settings.section.layout", icon: LayoutPanelTop },
   { id: "appearance", labelKey: "settings.section.appearance", icon: Palette },
@@ -84,6 +92,7 @@ export const SECTION_ITEMS: Array<{
  */
 export const SECTION_GATE: Partial<Record<SettingsSection, string>> = {
   map: "settings.mapPreferences",
+  terrainAnalysis: "settings.mapPreferences",
   geoEditor: "settings.mapPreferences",
   geocoding: "settings.geocoding",
   environment: "settings.environment",

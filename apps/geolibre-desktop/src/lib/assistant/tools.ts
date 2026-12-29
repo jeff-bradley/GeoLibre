@@ -19,6 +19,7 @@ import * as maplibregl from "maplibre-gl";
 import { tool } from "@strands-agents/sdk";
 import type { FeatureCollection } from "geojson";
 import { z } from "zod";
+import { loadScriptingApi } from "../scripting/load-scripting-api";
 import { projectedGeoJsonCrs } from "../crs-utils";
 import { consoleDeps, runConsoleCode } from "../pyodide/pyodide-console";
 import { rewriteCloudUrls } from "../sql-cloud-urls";
@@ -602,15 +603,12 @@ export function createHostAssistantTools(deps: AssistantToolDeps): Tool[] {
       params: Record<string, unknown>;
     }) => Promise<{ logs?: string[]; resultLayerIds?: string[] }>;
   };
-  let scriptingPromise: Promise<ScriptingHandlers> | null = null;
-  const getScripting = (): Promise<ScriptingHandlers> => {
-    scriptingPromise ??= import("../scripting/scriptingApi").then(
-      ({ createScriptingHandlers }) =>
-        createScriptingHandlers({
-          getController: deps.getMapController,
-        }) as unknown as ScriptingHandlers,
-    );
-    return scriptingPromise;
+  let scripting: ScriptingHandlers | null = null;
+  const getScripting = async (): Promise<ScriptingHandlers> => {
+    const { createScriptingHandlers } = await loadScriptingApi();
+    return (scripting ??= createScriptingHandlers({
+      getController: deps.getMapController,
+    }) as unknown as ScriptingHandlers);
   };
 
   const listLayers = tool({

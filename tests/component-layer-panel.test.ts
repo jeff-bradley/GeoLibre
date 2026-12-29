@@ -775,6 +775,51 @@ describe("LayerPanel", () => {
     assert.ok(screen.getByRole("dialog", { name: "Remove layer?" }));
   });
 
+  it("offers a refresh for delimited text read from a URL, but not for geocoded addresses", () => {
+    const url = "https://docs.google.com/spreadsheets/d/1ExampleSheet_id/edit?usp=sharing";
+    const source = { type: "geojson", url } as const;
+    const metadata = { sourceKind: "delimited-text", delimiter: "," };
+    useAppStore.setState({
+      layers: [
+        geojsonLayer({ id: "sheet", name: "Stations", source, sourcePath: url, metadata }),
+        geojsonLayer({
+          id: "geocoded",
+          name: "Shops",
+          source,
+          sourcePath: url,
+          metadata: { ...metadata, addressColumns: ["street", "city"] },
+        }),
+      ],
+    });
+    renderLayerPanel();
+    const note = "Not available for geocoded addresses";
+    /** Whether each refresh entry of a layer's menu is enabled, and whether the note shows. */
+    const refreshEntries = (name: string) => {
+      const button = within(row(name)).getByRole("button", { name: "Layer actions" });
+      fireEvent.pointerDown(button, { button: 0, ctrlKey: false });
+      const menu = screen.getByRole("menu");
+      const enabled = (label: string) =>
+        !within(menu).getByRole("menuitem", { name: label }).hasAttribute("data-disabled");
+      const entries = {
+        refresh: enabled("Refresh"),
+        autoRefresh: enabled("Auto refresh"),
+        note: within(menu).queryAllByText(note).length === 1,
+      };
+      fireEvent.keyDown(menu, { key: "Escape" });
+      return entries;
+    };
+    assert.deepEqual(refreshEntries("Stations"), {
+      refresh: true,
+      autoRefresh: true,
+      note: false,
+    });
+    assert.deepEqual(refreshEntries("Shops"), {
+      refresh: false,
+      autoRefresh: false,
+      note: true,
+    });
+  });
+
   // Issue #3985: right-clicking in the Layers panel must suppress the browser
   // context menu (which carries a page-level "Refresh" that wipes the project)
   // and open the layer/group actions menu instead.
@@ -854,5 +899,41 @@ describe("LayerPanel", () => {
       renameInput.dispatchEvent(inputEvent);
     });
     assert.equal(inputEvent.defaultPrevented, false);
+  });
+
+  it("leaves an excluded field out of the Shapefile export warning", async (t) => {
+    const id = useAppStore.getState().addGeoJsonLayer("Trees", {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          geometry: { type: "Point", coordinates: [0, 0] },
+          properties: { порода: "Oak", field: "north", private_remarks: "x" },
+        },
+      ],
+    });
+    useAppStore.getState().updateLayer(id, {
+      fieldVisibility: { field: "excluded", private_remarks: "excluded" },
+    });
+    const picker = async () => ({
+      name: "Trees.zip",
+      createWritable: async () => ({ write: async () => {}, close: async () => {} }),
+    });
+    Object.assign(window, { showSaveFilePicker: picker });
+    t.after(() => Reflect.deleteProperty(window, "showSaveFilePicker"));
+    renderLayerPanel();
+
+    act(() => {
+      row("Trees").dispatchEvent(
+        new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+      );
+    });
+    fireEvent.keyDown(screen.getByRole("menuitem", { name: "Export" }), { key: "ArrowRight" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Shapefile (zipped)" }));
+    const status = await screen.findByText(/^Layer exported\./);
+    assert.equal(
+      status.textContent,
+      "Layer exported. Shapefile field names are ASCII only, so these are renamed: порода → field",
+    );
   });
 });
