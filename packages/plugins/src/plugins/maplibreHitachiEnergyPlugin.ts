@@ -972,9 +972,28 @@ function applyHitachiLayerStyling(
       storeNativeIds.add(`geolibre-lyr-${ml.id}-point`);
     }
 
+    const setPaintIfChanged = (layerId: string, prop: string, value: unknown) => {
+      try {
+        const current = map.getPaintProperty?.(layerId, prop);
+        if (JSON.stringify(current) !== JSON.stringify(value)) {
+          map.setPaintProperty(layerId, prop, value);
+        }
+      } catch {
+        // Ignore transient style layer updates while tiles initialize
+      }
+    };
+
+    const setZoomRangeIfChanged = (layerSpec: any, minZoom: number, maxZoom: number) => {
+      if (typeof (map as any).setLayerZoomRange !== "function") return;
+      const curMin = typeof layerSpec.minzoom === "number" ? layerSpec.minzoom : 0;
+      const curMax = typeof layerSpec.maxzoom === "number" ? layerSpec.maxzoom : 24;
+      if (curMin !== minZoom || curMax !== maxZoom) {
+        (map as any).setLayerZoomRange(layerSpec.id, minZoom, maxZoom);
+      }
+    };
+
     for (const ml of styleObj.layers) {
       const mlAny = ml as any;
-      const isNew = existingMapLayers && !existingMapLayers.has(ml.id);
       const isStoreNativeLayer = storeNativeIds.has(ml.id);
       const isStoreSourceLayer = typeof mlAny.source === "string" && storeSourceIds.has(mlAny.source);
       const isMatchingSource =
@@ -990,80 +1009,82 @@ function applyHitachiLayerStyling(
           format.layer.metadata.sourceLayers.some((sl: string) => mlAny["source-layer"] === sl || ml.id.includes(sl))) ||
         ml.id.includes(dataset.id) ||
         ml.id.includes(format.layer.id);
+      // Only fall back to `existingMapLayers` diff when we haven't yet seen this dataset's store layer
+      // (prevents concurrent multi-layer loads like Grid Routing from cross-styling each other's layers).
+      const isNewUnmatched =
+        currentStoreLayers.length === 0 && existingMapLayers && !existingMapLayers.has(ml.id);
 
-      if (isNew || isMatchingSource) {
+      if (isMatchingSource || isNewUnmatched) {
         try {
-          if (typeof (map as any).setLayerZoomRange === "function") {
-            (map as any).setLayerZoomRange(
-              ml.id,
-              typeof style.minZoom === "number" ? style.minZoom : 0,
-              typeof style.maxZoom === "number" ? style.maxZoom : 24,
-            );
-          }
+          setZoomRangeIfChanged(
+            ml,
+            typeof style.minZoom === "number" ? style.minZoom : 0,
+            typeof style.maxZoom === "number" ? style.maxZoom : 24,
+          );
           // Line paint styling (transmission lines, borders, routes)
           if (ml.type === "line") {
             const effectiveLineOpacity =
               (style.strokeOpacity !== undefined ? style.strokeOpacity : (style.lineOpacity !== undefined ? style.lineOpacity : 1)) *
               (targetOpacity !== undefined ? targetOpacity : 1);
-            map.setPaintProperty(ml.id, "line-opacity", effectiveLineOpacity);
+            setPaintIfChanged(ml.id, "line-opacity", effectiveLineOpacity);
             if (style.lineColorExpression) {
-              map.setPaintProperty(ml.id, "line-color", style.lineColorExpression);
+              setPaintIfChanged(ml.id, "line-color", style.lineColorExpression);
             } else if (style.strokeColor) {
-              map.setPaintProperty(ml.id, "line-color", style.strokeColor);
+              setPaintIfChanged(ml.id, "line-color", style.strokeColor);
             }
             if (style.lineWidthExpression) {
-              map.setPaintProperty(ml.id, "line-width", style.lineWidthExpression);
+              setPaintIfChanged(ml.id, "line-width", style.lineWidthExpression);
             } else if (style.lineWidth !== undefined) {
-              map.setPaintProperty(ml.id, "line-width", style.lineWidth);
+              setPaintIfChanged(ml.id, "line-width", style.lineWidth);
             } else if (style.strokeWidth !== undefined) {
-              map.setPaintProperty(ml.id, "line-width", style.strokeWidth);
+              setPaintIfChanged(ml.id, "line-width", style.strokeWidth);
             }
           // Polygon fill paint styling (census tracts, regions)
           } else if (ml.type === "fill") {
             const effectiveFillOpacity =
               (style.fillOpacity !== undefined ? style.fillOpacity : 1) *
               (targetOpacity !== undefined ? targetOpacity : 1);
-            map.setPaintProperty(ml.id, "fill-opacity", effectiveFillOpacity);
+            setPaintIfChanged(ml.id, "fill-opacity", effectiveFillOpacity);
             if (style.fillColorExpression) {
-              map.setPaintProperty(ml.id, "fill-color", style.fillColorExpression);
+              setPaintIfChanged(ml.id, "fill-color", style.fillColorExpression);
             } else if (style.fillColor) {
-              map.setPaintProperty(ml.id, "fill-color", style.fillColor);
+              setPaintIfChanged(ml.id, "fill-color", style.fillColor);
             }
             if (style.strokeColor) {
-              map.setPaintProperty(ml.id, "fill-outline-color", style.strokeColor);
+              setPaintIfChanged(ml.id, "fill-outline-color", style.strokeColor);
             }
           // Point / Circle paint styling (substations, plants, data centers, weather stations)
           } else if (ml.type === "circle") {
             const effectiveCircleOpacity =
               (style.circleOpacity !== undefined ? style.circleOpacity : (style.fillOpacity !== undefined ? style.fillOpacity : 1)) *
               (targetOpacity !== undefined ? targetOpacity : 1);
-            map.setPaintProperty(ml.id, "circle-opacity", effectiveCircleOpacity);
+            setPaintIfChanged(ml.id, "circle-opacity", effectiveCircleOpacity);
             if (style.circleColorExpression) {
-              map.setPaintProperty(ml.id, "circle-color", style.circleColorExpression);
+              setPaintIfChanged(ml.id, "circle-color", style.circleColorExpression);
             } else if (style.circleColor || style.fillColor) {
-              map.setPaintProperty(ml.id, "circle-color", style.circleColor ?? style.fillColor);
+              setPaintIfChanged(ml.id, "circle-color", style.circleColor ?? style.fillColor);
             }
             if (style.circleRadiusExpression) {
-              map.setPaintProperty(ml.id, "circle-radius", style.circleRadiusExpression);
+              setPaintIfChanged(ml.id, "circle-radius", style.circleRadiusExpression);
             } else if (style.circleRadius !== undefined) {
-              map.setPaintProperty(ml.id, "circle-radius", style.circleRadius);
+              setPaintIfChanged(ml.id, "circle-radius", style.circleRadius);
             }
             if (style.circleStrokeColor || style.strokeColor) {
-              map.setPaintProperty(ml.id, "circle-stroke-color", style.circleStrokeColor ?? style.strokeColor);
+              setPaintIfChanged(ml.id, "circle-stroke-color", style.circleStrokeColor ?? style.strokeColor);
             }
             if (style.circleStrokeWidthExpression) {
-              map.setPaintProperty(ml.id, "circle-stroke-width", style.circleStrokeWidthExpression);
+              setPaintIfChanged(ml.id, "circle-stroke-width", style.circleStrokeWidthExpression);
             } else if (style.circleStrokeWidth !== undefined || style.strokeWidth !== undefined) {
-              map.setPaintProperty(ml.id, "circle-stroke-width", style.circleStrokeWidth ?? style.strokeWidth);
+              setPaintIfChanged(ml.id, "circle-stroke-width", style.circleStrokeWidth ?? style.strokeWidth);
             }
           // Raster paint styling (Cloud-Optimized GeoTIFF, imagery)
           } else if (ml.type === "raster") {
             const effectiveRasterOpacity =
               (style.rasterOpacity !== undefined ? style.rasterOpacity : (style.opacity !== undefined ? style.opacity : 1)) *
               (targetOpacity !== undefined ? targetOpacity : 1);
-            map.setPaintProperty(ml.id, "raster-opacity", effectiveRasterOpacity);
+            setPaintIfChanged(ml.id, "raster-opacity", effectiveRasterOpacity);
             if (style.rasterResampling) {
-              map.setPaintProperty(ml.id, "raster-resampling", style.rasterResampling);
+              setPaintIfChanged(ml.id, "raster-resampling", style.rasterResampling);
             }
           }
         } catch (e) {
