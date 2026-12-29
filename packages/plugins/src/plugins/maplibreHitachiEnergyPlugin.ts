@@ -974,9 +974,9 @@ function applyHitachiLayerStyling(
 
     const setPaintIfChanged = (layerId: string, prop: string, value: unknown) => {
       try {
-        const current = map.getPaintProperty?.(layerId, prop);
+        const current = (map as any).getPaintProperty?.(layerId, prop);
         if (JSON.stringify(current) !== JSON.stringify(value)) {
-          map.setPaintProperty(layerId, prop, value);
+          (map as any).setPaintProperty(layerId, prop, value);
         }
       } catch {
         // Ignore transient style layer updates while tiles initialize
