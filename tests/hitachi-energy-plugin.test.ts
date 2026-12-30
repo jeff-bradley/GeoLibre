@@ -434,17 +434,17 @@ describe("maplibreHitachiRoutingPlugin", () => {
     assert.ok(panel);
     assert.equal(panel.title, "Grid Routing");
 
-    // AI routing tools are registered and stay active after panel closes
+    // AI routing tools are scoped to hitachi-grid-routing so activate_plugin returns & loads them in the same turn
     const tools = listAssistantTools().map((t) => t.name);
-    assert.ok(tools.some((n) => n.includes("route_plant_to_datacenter")));
-    assert.ok(tools.some((n) => n.includes("find_plants_for_datacenter")));
-    assert.ok(tools.some((n) => n.includes("route_substations")));
+    assert.ok(tools.some((n) => n.includes("hitachi-grid-routing_route_plant_to_datacenter")));
+    assert.ok(tools.some((n) => n.includes("hitachi-grid-routing_find_plants_for_datacenter")));
+    assert.ok(tools.some((n) => n.includes("hitachi-grid-routing_route_substations")));
 
     manager.deactivate(HITACHI_ROUTING_PLUGIN_ID, app);
     assert.equal(manager.isActive(HITACHI_ROUTING_PLUGIN_ID), false);
     assert.equal(getRightPanel(HITACHI_ROUTING_PLUGIN_ID), undefined);
     const afterTools = listAssistantTools().map((t) => t.name);
-    assert.ok(afterTools.some((n) => n.includes("route_plant_to_datacenter")));
+    assert.ok(!afterTools.some((n) => n.includes("hitachi-grid-routing_route_plant_to_datacenter")));
   });
 
   it("routes Plant -> Data Center with fallback snap and publishes Corridor, Tie, and Hop layers", async () => {
