@@ -1313,13 +1313,13 @@ function registerHitachiRoutingAssistantTools(api: GeoLibreAppAPI): () => void {
     unregisterRoutingGuidance = registerAssistantGuidance(
       [
         "## Hitachi Energy Grid Transmission Routing Tools",
+        "- IMPORTANT: Always call these purpose-built `duckrouting` tools directly (do NOT manually trace grid paths or probe `duckrouting_*` functions with `run_sql` first, and do NOT wait to activate the plugin — these tools are already ready to call).",
         "- Call `route_plant_to_datacenter` when the user asks to route transmission lines between a Power Plant and a Data Center.",
-        "- Call `find_plants_for_datacenter` when the user asks which power plants can supply or reach a Data Center along the transmission grid.",
+        "- Call `find_plants_for_datacenter` when the user asks which power plants can supply or power/reach a Data Center along the transmission grid.",
         "- Call `route_substations` when the user asks to trace transmission paths between two substations.",
         "- All three tools support `replacePrevious` (default `true`). Pass `replacePrevious: false` whenever you run multiple routes or want to keep prior routing/spider layers on the map side-by-side (e.g., comparing several plants to a Data Center, or routing after `find_plants_for_datacenter`).",
         "- `route_plant_to_datacenter` and `find_plants_for_datacenter` also accept map coordinates (`lon`/`lat`, `plantLon`/`plantLat`, `datacenterLon`/`datacenterLat`) and `overrideDcSubNodeId`.",
       ].join("\n"),
-      HITACHI_ROUTING_PLUGIN_ID,
     );
   } catch (err) {
     console.warn("[Hitachi Grid Routing] Failed to register assistant tools:", err);

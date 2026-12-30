@@ -935,6 +935,11 @@ export async function runHitachiRoutingSql(
       for (const [viewName, signedUrl] of viewEntries) {
         const handle = `${viewName}.parquet`;
         if (handleMap.get(handle) !== signedUrl) {
+          try {
+            await db.dropFile(handle);
+          } catch {
+            // Ignore when the handle was not previously registered in DuckDB
+          }
           await db.registerFileURL(handle, signedUrl, DuckDBDataProtocol.HTTP, true);
           handleMap.set(handle, signedUrl);
         }
